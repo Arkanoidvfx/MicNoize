@@ -1360,8 +1360,9 @@ impl App {
             logs::note(
                 &runtime_root,
                 &format!(
-                    "Запуск Mic Noize {}; GPU: {}",
+                    "Запуск Mic Noize {}{}; GPU: {}",
                     env!("CARGO_PKG_VERSION"),
+                    if tray_start { " (в трее)" } else { "" },
                     match &gpu {
                         Ok((arch, name)) => format!("{name} ({arch})"),
                         Err(error) => error.clone(),
@@ -2389,12 +2390,25 @@ impl App {
     }
     fn resume_processing(&mut self,intent:ResumeIntent) {
         if self.controls.rvc {self.engine.rvc(true,self.controls.rvc_options);}
-        self.auto_started = !intent.microphone;
+        // There is no Start button: the microphone always comes back. `intent.microphone` is
+        // false when the update or repair caught it failed or before its first start (an
+        // update applied right after sign-in), and honouring that left it off for good.
+        self.auto_started = false;
         self.resume_monitor=(intent.monitor!=0).then_some((intent.monitor,intent.full_monitor));
-        if intent.microphone {self.auto_start();}
+        self.auto_start();
         if intent.headphones && let Some(output)=&self.headphone_output {
             self.headphone_busy=true;self.engine.headphones(true,output.id.clone(),self.headphone_denoise);
         }
+    }
+    /// The virtual microphone became ready: a start that failed while it was coming up after
+    /// sign-in retries now instead of sitting out its pause (up to a minute).
+    fn device_changed(&mut self, state: engine::DeviceState, detail: String) {
+        let state = if self.driver_ready { state } else { engine::DeviceState::WaitingDriver };
+        if state == engine::DeviceState::Ready && self.device_state != state && self.snapshot.state == 5 && self.auto_started {
+            self.recovery.due = Some(Instant::now());
+        }
+        self.device_state = state;
+        self.device_detail = detail;
     }
     fn auto_start(&mut self) {
         if self.auto_started
@@ -2491,8 +2505,13 @@ impl App {
                 } else {
                     [0; 4]
                 };
-                if !cfg!(test) && self.ticks.is_multiple_of(20) {
+                // A failed start watches the device every second (the tick is 250 ms then).
+                if !cfg!(test) && self.ticks.is_multiple_of(if self.snapshot.state == 5 { 4 } else { 20 }) {
                     self.engine.request_device_state();
+                }
+                if !cfg!(test) && self.ticks.is_multiple_of(20) {
+                    // A device list that failed (audio service not up yet) is asked for again.
+                    if !self.devices_known && !self.quitting { self.engine.refresh(); }
                     let warning = engine::tag_task_warning();
                     if warning != self.task_warning {
                         if self.message == self.task_warning { self.message.clear(); }
@@ -2669,10 +2688,7 @@ impl App {
                                 self.dirty = Some(Instant::now());
                             }
                         }
-                        Reply::DeviceState(_,state,detail) => {
-                            self.device_state=if self.driver_ready{state}else{engine::DeviceState::WaitingDriver};
-                            self.device_detail=detail;
-                        }
+                        Reply::DeviceState(_,state,detail) => self.device_changed(state, detail),
                         Reply::Devices(result) => match result {
                             Ok((i, o)) => {
                                 self.devices_known = true;
@@ -6861,6 +6877,24 @@ sounds=119:80:boom.wav	121:30:airhorn.mp3.wav",
             std::thread::sleep(Duration::from_millis(10));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn microphone_comes_back_after_sign_in_failures() {
+        let (mut app, _) = App::from_settings(Settings::for_test("")).unwrap().unwrap();
+        // An update or repair that caught the microphone failed or not started yet.
+        app.auto_started = true;
+        app.resume_processing(ResumeIntent{microphone:false,headphones:false,monitor:0,full_monitor:false});
+        assert!(!app.auto_started, "a saved «not running» must not keep the microphone off");
+        app.auto_started = true;
+        app.snapshot.state = 5;
+        app.device_state = engine::DeviceState::WaitingEndpoint;
+        let later = Instant::now() + Duration::from_secs(60);
+        app.recovery.due = Some(later);
+        app.device_changed(engine::DeviceState::Ready, String::new());
+        assert!(app.recovery.take_due(Instant::now()), "the device came up: retry now");
+        app.recovery.due = Some(later);
+        app.device_changed(engine::DeviceState::Ready, String::new());
+        assert!(!app.recovery.take_due(Instant::now()), "no change: the pause stays");
     }
     #[test]
     fn setup_card_shows_only_for_a_problem() {
