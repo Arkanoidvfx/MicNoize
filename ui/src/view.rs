@@ -528,6 +528,21 @@ fn db_text(peak: f32) -> String {
     if v <= -99.0 { "-∞ dB".into() } else { format!("{:.0} dB", v) }
 }
 
+/// Setup trouble on Шумодав: a card when the voice cannot run, a line in the title row when it does.
+enum Setup<'a> {
+    Card(Element<'a, Msg>),
+    Notice(SetupNotice),
+}
+struct SetupNotice {
+    text: String,
+    alarm: bool,
+    button: Option<(&'static str, Msg, usize)>,
+}
+/// The pickers' row of the device card; the unfolded route keeps the same height.
+const DEVICES_H: f32 = 95.0;
+/// What is left under the title row in the smallest window.
+const HEADPHONE_LAYER_H: f32 = 540.0;
+
 impl App {
     pub fn clock(&self) -> Clock {
         Clock {
@@ -675,22 +690,9 @@ impl App {
             self.main_view()
         };
         let mut page = column![].spacing(12).width(Length::Fill).height(Length::Fill);
-        if !self.message.is_empty() {
-            let (color, glyph) = match self.message.as_str() {
-                DEVICE_REPAIRED => (GREEN, glyph::CHECK),
-                DEVICE_REPAIRING => (DIM, glyph::REFRESH),
-                _ => (RED, glyph::WARNING),
-            };
-            page = page.push(
-                container(row![icon(glyph, 14, color), label(&self.message, 13, color)].spacing(10).align_y(iced::Center))
-                    .padding([9, 14])
-                    .width(Length::Fill)
-                    .style(move |_| container::Style {
-                        background: Some(Color { a: 0.08, ..color }.into()),
-                        border: Border { color: Color { a: 0.45, ..color }, width: 1.0, radius: 8.0.into() },
-                        ..Default::default()
-                    }),
-            );
+        // «Шумодав» has no room to grow: it shows the message in its title row (`title_notice`).
+        if !self.message.is_empty() && !self.page_main() {
+            page = page.push(self.message_box(13, [9, 14]));
         }
         // The soundpad owns its own scrollable list (and the "body" id) so its toolbar and
         // sidebar stay put while hundreds of clips scroll.
@@ -709,6 +711,48 @@ impl App {
             .padding(iced::Padding { top: 20.0, right: 14.0, bottom: 6.0, left: 26.0 })
             .into()
         }
+    }
+
+    fn message_box(&self, size: u32, padding: [u16; 2]) -> widget::Container<'_, Msg> {
+        let (color, glyph) = match self.message.as_str() {
+            DEVICE_REPAIRED => (GREEN, glyph::CHECK),
+            DEVICE_REPAIRING => (DIM, glyph::REFRESH),
+            _ => (RED, glyph::WARNING),
+        };
+        container(row![icon(glyph, size + 1, color), label(&self.message, size, color).line_height(1.2)].spacing(10).align_y(iced::Center))
+            .padding(padding)
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Color { a: 0.08, ..color }.into()),
+                border: Border { color: Color { a: 0.45, ..color }, width: 1.0, radius: 8.0.into() },
+                ..Default::default()
+            })
+    }
+    /// The place right of «Как пользоваться» on Шумодав, for what must be read but may not push
+    /// the page down: an error, else setup trouble while the voice runs, else why NVIDIA is not
+    /// used. Up to three lines; the setup's button stays beside an error.
+    fn title_notice(&self, setup: Option<SetupNotice>) -> Element<'_, Msg> {
+        let (setup_text, setup_button) = match setup {
+            Some(SetupNotice { text, alarm, button }) => (Some((text, if alarm { RED } else { DIM })), button),
+            None => (None, None),
+        };
+        let note = setup_text.or_else(|| match self.denoiser.0 {
+            _ if !self.running() => None,
+            2 => Some((format!("Шумодав выключен: {}. Голос, эффекты и виртуальный микрофон работают.", self.denoiser.1), ORANGE)),
+            3 => Some((format!("Шумодав DeepFilterNet на процессоре (+30 мс). NVIDIA: {}", self.denoiser.1), DIM)),
+            4 => Some((format!("Шум уже убран на входе ({}): свой шумодав выключен, силу задаёт он.", self.denoiser.1), DIM)),
+            _ => None,
+        });
+        let text: Element<'_, Msg> = match note {
+            _ if !self.message.is_empty() => self.message_box(12, [4, 10]).into(),
+            Some((note, color)) => label(note, 12, color).width(Length::Fill).into(),
+            None => Space::new().width(Length::Fill).into(),
+        };
+        row![container(text).width(Length::Fill).max_height(56).clip(true)]
+            .push(setup_button.map(|(text, message, id)| action(medium(text, 12, ORANGE_DARK), message, self.focus == id, true).padding([4, 12])))
+            .spacing(10)
+            .align_y(iced::Center)
+            .into()
     }
 
     /// The page area painted offscreen, small, for the page-switch pixelation.
@@ -927,6 +971,7 @@ impl App {
             _ => format!("NVIDIA Denoiser v{}", self.version),
         };
         let gpu = match &self.gpu {
+            _ if matches!(self.denoiser.0, 2..=4) => self.denoiser.1.clone(),
             Ok((_, name)) => format!("{}, буфер {} мс", name.trim_start_matches("NVIDIA ").trim_start_matches("GeForce "), self.buffer),
             Err(_) => format!("буфер {} мс", self.buffer),
         };
@@ -970,30 +1015,29 @@ impl App {
             .align_y(iced::Center)
             .width(Length::Fill)
         };
-        let mut devices = column![
-            container(row![device_card(mic), device_card(phones)].spacing(12)).padding(12),
+        // The unfolded route takes the pickers' place instead of adding a row to the page.
+        let top: Element<'_, Msg> = if self.route_open {
+            row![
+                fixed(glyph::CHIP, "Обработка", processing, gpu),
+                icon(glyph::RIGHT, 12, ORANGE),
+                fixed(glyph::OUTPUT, "Выход", output, if self.output.as_ref().is_some_and(|o| o.id == "TAG") {
+                    // Mic Noize holds the Windows default: Discord on «По умолчанию» survives a replugged microphone.
+                    "В Discord выберите «По умолчанию»".into()
+                } else {
+                    "Выберите его микрофоном в Discord".into()
+                }),
+            ]
+            .spacing(14)
+            .align_y(iced::Center)
+            .into()
+        } else {
+            row![device_card(mic), device_card(phones)].spacing(12).into()
+        };
+        let devices = column![
+            container(top).padding([10, 12]).center_y(DEVICES_H),
             container(Space::new().height(1)).width(Length::Fill).style(|_| container::Style { background: Some(LINE.into()), ..Default::default() }),
             route_toggle,
         ];
-        if self.route_open {
-            devices = devices.push(
-                container(
-                    row![
-                        fixed(glyph::CHIP, "Обработка", processing.clone(), gpu),
-                        icon(glyph::RIGHT, 12, ORANGE),
-                        fixed(glyph::OUTPUT, "Выход", output.clone(), if self.output.as_ref().is_some_and(|o| o.id == "TAG") {
-                            // Mic Noize holds the Windows default: Discord on «По умолчанию» survives a replugged microphone.
-                            "В Discord выберите «По умолчанию»".into()
-                        } else {
-                            "Выберите его микрофоном в Discord".into()
-                        }),
-                    ]
-                    .spacing(14)
-                    .align_y(iced::Center),
-                )
-                .padding(iced::Padding { top: 0.0, right: 14.0, bottom: 12.0, left: 14.0 }),
-            );
-        }
         let devices = container(devices).width(Length::Fill).style(|_| container::Style {
             background: Some(CARD.into()),
             border: Border { color: LINE, width: 1.0, radius: 10.0.into() },
@@ -1027,11 +1071,10 @@ impl App {
                 ],
                 row![
                     label(if gate_on { format!("Гейт: {:.0} dB", self.controls.noise_gate_db) } else { "Гейт выключен".into() }, 12, if gate_on { ORANGE } else { DIM }),
-                    caption("Порог на «После» · слева / ПКМ — выкл. · метка под ним — удержание"),
+                    caption("Порог на «После» (до гейта) · слева / ПКМ: выкл. · метка: удержание · гейт в Discord отключите"),
                 ].spacing(12).align_y(iced::Center),
-                caption("«После» показывает уровень до гейта. Не забудьте отключить гейт в Discord."),
             ]
-            .spacing(10),
+            .spacing(8),
         )
         .padding([12, 16]);
 
@@ -1040,25 +1083,31 @@ impl App {
         let segments = if top > 100.0 { 20 } else { 10 };
         let strength = (self.controls.intensity * 100.0).min(top);
         let risky = strength > 100.0;
+        // A tune's result needs the room of the tall sliders until it is dismissed.
+        let result = self.shown_tune().is_some_and(|t| t.phase == tune::Phase::Done);
+        let sized = |slider: tacho::Tacho<'static, Msg>| if result { slider.compact() } else { slider };
+        let (slider_gap, slider_padding) = if result { (6, [10, 16]) } else { (10, [14, 16]) };
         let noise_card = container(
             column![
-                row![bold("Шумоподавление", 14, INK), Space::new().width(Length::Fill)].height(26).align_y(iced::Center),
+                // The warning sits in the heading, so crossing 100 % moves nothing under the pointer.
+                row![bold("Шумоподавление", 14, INK).wrapping(iced::widget::text::Wrapping::None), Space::new().width(Length::Fill)]
+                    .push(risky.then(|| {
+                        // Solid, or the tape's lettering shows through the words.
+                        container(row![icon(glyph::WARNING, 12, RED), label("Выше 100% возможны редкие неполадки в голосе", 11, RED).line_height(1.15).width(146)].spacing(7).align_y(iced::Center))
+                            .padding([0, 8])
+                            .center_y(Length::Fill)
+                            .style(|_| container::Style { background: Some(Color::from_rgb8(0x24, 0x1C, 0x1D).into()), border: Border { radius: 6.0.into(), ..Border::default() }, ..Default::default() })
+                    }))
+                    .height(26)
+                    .align_y(iced::Center),
                 frame(
-                    tacho(0.0..=top, strength, Msg::Intensity, clock).default(40.0).red_above(100.0).segments(segments),
+                    sized(tacho(0.0..=top, strength, Msg::Intensity, clock).default(40.0).red_above(100.0).segments(segments)),
                     self.ring(self.focus == INTENSITY),
                 ),
             ]
-            .push(risky.then(|| {
-                row![
-                    icon(glyph::WARNING, 12, Color::from_rgb8(0xFF, 0x77, 0x76)),
-                    label("Выше 100% могут наблюдаться редкие звуковые неполадки в голосе", 12, Color::from_rgb8(0xFF, 0x77, 0x76)),
-                ]
-                .spacing(7)
-                .align_y(iced::Center)
-            }))
-            .spacing(10),
+            .spacing(slider_gap),
         )
-        .padding([14, 16])
+        .padding(slider_padding)
         .width(Length::Fill);
         // In the red zone the card's background carries the police tape under its content.
         // The tape layer is always in the tree (drawn only in the red zone): adding it on the fly
@@ -1075,50 +1124,58 @@ impl App {
                 .height(26)
                 .align_y(iced::Center),
                 frame(
-                    tacho(0.0..=top, (self.controls.alternate_intensity * 100.0).min(top), Msg::AlternateIntensity, clock)
+                    sized(tacho(0.0..=top, (self.controls.alternate_intensity * 100.0).min(top), Msg::AlternateIntensity, clock)
                         .default(10.0)
                         .red_above(100.0)
                         .segments(segments)
-                        .phase(20.0 * 64.0 + 128.0),
+                        .phase(20.0 * 64.0 + 128.0)),
                     self.ring(self.focus == ALT_INTENSITY),
                 ),
             ]
-            .spacing(10),
-        );
-        let mut body = column![row![title("Шумодав"), action(label("Как пользоваться", 13, INK), Msg::Page(8), self.focus == focus::GUIDE, false)].spacing(14).align_y(iced::Center)]
-            .push(self.setup_card())
+            .spacing(slider_gap),
+        )
+        .padding(slider_padding);
+        // Setup that blocks the voice takes the meters' place (nothing to measure yet); while the
+        // voice runs it is a notice in the title row.
+        let (setup_card, notice) = match self.setup() {
+            Some(Setup::Card(card)) => (Some(card), None),
+            Some(Setup::Notice(notice)) => (None, Some(notice)),
+            None => (None, None),
+        };
+        let gap = if self.shown_tune().is_some() { 8 } else { 12 };
+        let header = row![
+            title("Шумодав"),
+            action(label("Как пользоваться", 13, INK), Msg::Page(8), self.focus == focus::GUIDE, false),
+            self.title_notice(notice),
+        ]
+        .spacing(14)
+        .align_y(iced::Center);
+        let meters = setup_card.is_none().then_some(meters);
+        let body = column![]
+            .push(setup_card)
             .push(devices)
             .push(meters)
             .push(row![noise_card, hold_card].spacing(14))
             .push(self.tune_panel())
-            .spacing(14);
-        // Without NVIDIA the sliders do nothing; say so next to them, not in the error line.
-        let note = if self.denoiser.0 == 2 && self.running() {
-            Some((format!("Шумодав выключен: {}. Голос, эффекты и виртуальный микрофон работают.", self.denoiser.1), ORANGE))
-        } else if self.denoiser.0 == 3 && self.running() {
-            Some((format!("Шумодав DeepFilterNet на процессоре (+30 мс). NVIDIA: {}", self.denoiser.1), DIM))
-        } else if self.denoiser.0 == 4 && self.running() {
-            Some((format!("Шум уже убран на входе ({}): свой шумодав выключен, силу задаёт он.", self.denoiser.1), DIM))
-        } else {
-            None
-        };
-        if let Some((note, color)) = note {
-            body = body.push(label(note, 12, color));
-        }
+            .spacing(gap);
         if !open {
-            return body.into();
+            return column![header, body].spacing(gap).into();
         }
-        // The headphone settings open over the page, anchored under the gear. A stack is as
-        // tall as its first layer, so the page gets room below for the panel's last rows (the
-        // mixer hint, a failure and its button); it still fits a 1040×740 window unscrolled.
-        let body = body.push(Space::new().height(150));
+        // The headphone settings open over the page, anchored under the gear. A stack is as tall
+        // as its first layer: that is the room under the title row in the smallest window, which
+        // fits the panel with its last rows (the mixer hint, a failure and its button).
         let panel = self.headphone_panel();
-        widget::stack![
-            body,
-            container(widget::opaque(panel))
-                .padding(iced::Padding { top: 138.0, right: 12.0, ..Default::default() })
-                .align_right(Length::Fill),
+        column![
+            header,
+            widget::stack![
+                Space::new().width(Length::Fill).height(HEADPHONE_LAYER_H),
+                body,
+                container(widget::opaque(panel))
+                    .padding(iced::Padding { top: 90.0, right: 12.0, ..Default::default() })
+                    .align_right(Length::Fill),
+            ],
         ]
+        .spacing(gap)
         .into()
     }
 
@@ -1127,8 +1184,9 @@ impl App {
     /// or the install and about how long it takes. Every failure keeps its fix on its own tile.
     /// Shown only while something is missing, installing or blocks the voice (`setup_visible`). Compact: the
     /// page under it still fits the smallest window (960×680) without scrolling, so names stay
-    /// short enough for one line of a tile there.
-    fn setup_card(&self) -> Option<Element<'_, Msg>> {
+    /// short enough for one line of a tile there. Trouble that leaves the voice running (models
+    /// that did not download) comes back as a `Notice` for the title row.
+    fn setup(&self) -> Option<Setup<'_>> {
         use components::{Item, Phase, Reason};
         use focus::effects::{SETUP_DRIVER, SETUP_RETRY, SETUP_SETTINGS};
         #[derive(Clone, Copy, PartialEq)]
@@ -1339,6 +1397,15 @@ impl App {
             Some(status.total.saturating_sub(status.done) as f64 / rate + ahead * status.total as f64 / 150e6)
         });
 
+        if !self.setup_blocks() {
+            let tiles = [core, models, driver, start];
+            let left = eta.map_or(String::new(), |seconds| format!(", осталось {}", eta_text(seconds)));
+            let text = match tiles.iter().find(|t| t.mark == Mark::Active && t.button.is_none()) {
+                Some(t) if !alarm && self.core_installing => format!("{headline}: {}{left}. Голос пока идёт без них.", t.main),
+                _ => format!("{headline}. {line}"),
+            };
+            return Some(Setup::Notice(SetupNotice { text, alarm, button: tiles.into_iter().find_map(|t| t.button) }));
+        }
         let render = |t: Tile| -> Element<'static, Msg> {
             let (fill, edge, tint, icon_fill) = match t.mark {
                 Mark::Done => (Color::from_rgb8(0x1D, 0x1F, 0x1E), Color::from_rgb8(0x2B, 0x3A, 0x2F), GREEN, Color { a: 0.12, ..GREEN }),
@@ -1395,11 +1462,11 @@ impl App {
         }))
         .spacing(16)
         .align_y(iced::Center);
-        Some(
+        Some(Setup::Card(
             card(column![header, row![render(core), render(models), render(driver), render(start)].spacing(8)].spacing(8))
                 .padding([10, 14])
                 .into(),
-        )
+        ))
     }
 
     /// «Подбор под микрофон» under the strength sliders: finds the weakest strength that silences
@@ -1412,7 +1479,8 @@ impl App {
         let monitoring = self.monitor_all && matches!(self.monitor, 1 | 2);
         let (listening, listening_raw) = (monitoring && !self.monitor_raw, monitoring && self.monitor_raw);
         let ready = self.tune_ready();
-        let running = self.tune.as_ref().is_some_and(tune::Tune::running);
+        let tune = self.shown_tune();
+        let running = tune.is_some_and(tune::Tune::running);
         let mic = self.input.as_ref().map_or("микрофон не выбран".to_owned(), |d| d.name.clone());
         let saved = self.input.as_ref().and_then(|d| self.profile(&d.id));
 
@@ -1436,7 +1504,7 @@ impl App {
             listen_button("Без шумодава", listening_raw, Msg::TuneListenRaw, self.focus == TUNE_LISTEN_RAW),
         ]
         .spacing(6);
-        let tune_label = match &self.tune {
+        let tune_label = match tune {
             Some(t) if t.running() => "Остановить",
             Some(t) if t.phase == Phase::Done => "Ещё раз",
             _ if saved.is_some() => "Подобрать заново",
@@ -1449,8 +1517,10 @@ impl App {
             bold("Подбор под микрофон", 13, INK),
             // The microphone name gives way (clipped) before the buttons do.
             container(label(mic, 12, FAINT).wrapping(iced::widget::text::Wrapping::None)).width(Length::Fill).clip(true),
-            tune_button,
         ]
+        // Only while processing runs: they cannot play otherwise.
+        .push(can_listen.then_some(listen))
+        .push(tune_button)
         .spacing(10)
         .align_y(iced::Center);
 
@@ -1482,7 +1552,14 @@ impl App {
         };
         // The live input level during the tune: the same ragged «До» bars as the meter above.
         let live = |t: &tune::Tune, color: Color| tacho::level_meter(((t.level + 72.0) / 72.0).clamp(0.0, 1.0), true, color);
-        let left: Element<'_, Msg> = match &self.tune {
+        let prompt = |text: &'static str, step: usize, t: &tune::Tune| {
+            row![bold(text, 17, INK), numbers(format!("{} с", t.left(now)), 15, ORANGE), Space::new().width(Length::Fill), steps(step, false)]
+                .spacing(8)
+                .align_y(iced::Center)
+        };
+        // Beside the chart: what to do now or the chosen strength. Under both, the result's details.
+        let mut details = None;
+        let left: Element<'_, Msg> = match tune {
             Some(t) if t.phase == Phase::Quiet => {
                 // Sound in the silence does not fail the tune: the step waits and repeats.
                 let hint = if t.hearing_sound(now) {
@@ -1490,23 +1567,14 @@ impl App {
                 } else {
                     label("Фон как обычно: вентилятор, комната. Ползунок сам проходит силы.", 12, DIM)
                 };
-                column![
-                    steps(0, false),
-                    row![bold("Помолчите", 17, INK), numbers(format!("{} с", t.left(now)), 15, ORANGE)].spacing(8).align_y(iced::Center),
-                    live(t, Color::from_rgb8(0x8A, 0x8B, 0x92)),
-                    hint,
-                ]
-                .spacing(6)
-                .into()
+                column![prompt("Помолчите", 0, t), live(t, Color::from_rgb8(0x8A, 0x8B, 0x92)), hint].spacing(5).into()
             }
             Some(t) if t.phase == Phase::Voice => column![
-                steps(1, false),
-                row![bold("Скажите вслух", 17, INK), numbers(format!("{} с", t.left(now)), 15, ORANGE)].spacing(8).align_y(iced::Center),
-                medium(format!("«{}»", tune::PHRASE), 14, INK),
-                live(t, if t.hearing_voice() { ORANGE } else { Color::from_rgb8(0x8A, 0x8B, 0x92) }),
+                prompt("Скажите вслух", 1, t),
+                row![medium(format!("«{}»", tune::PHRASE), 14, INK), live(t, if t.hearing_voice() { ORANGE } else { Color::from_rgb8(0x8A, 0x8B, 0x92) })].spacing(12).align_y(iced::Center),
                 if t.hearing_voice() { label("Слышу голос. Можно повторять до конца отсчёта.", 12, DIM) } else { label("Обычным голосом, как говорите в Discord.", 12, DIM) },
             ]
-            .spacing(6)
+            .spacing(5)
             .into(),
             Some(t) if t.phase == Phase::Done => {
                 let residual = t.chosen_residual().map_or(String::new(), |r| format!(" После шумодава {r:.0} dB."));
@@ -1527,27 +1595,24 @@ impl App {
                         format!("{level}{}", harmed.unwrap_or_else(|| " Проходит без потерь.".to_owned()))
                     }
                 };
+                // One paragraph over the panel's whole width; the microphone's problems in orange.
+                let warnings = t.warnings().into_iter().map(|w| widget::span(format!(" {w}")).color(ORANGE));
+                details = Some(widget::rich_text::<(), Msg, _, _>(std::iter::once(widget::span(format!("{room} {voice}")).color(DIM)).chain(warnings).collect::<Vec<_>>()).size(12));
                 let mut result = column![
-                    steps(2, false),
                     row![
                         numbers(format!("{} %", t.chosen), 18, GREEN),
-                        label("подобрано и сохранено для этого микрофона", 12, DIM),
+                        label("сохранено для этого микрофона", 12, DIM),
                         Space::new().width(Length::Fill),
                         action(medium(format!("Вернуть {:.0} %", t.previous * 100.0), 12, INK), Msg::TuneUndo, self.focus == TUNE_UNDO, false).padding([3, 10]),
                     ]
                     .spacing(10)
                     .align_y(iced::Center),
-                    label(room, 12, DIM),
-                    label(voice, 12, DIM),
                 ]
                 .spacing(6);
-                for warning in t.warnings() {
-                    result = result.push(label(warning, 12, ORANGE));
-                }
                 // The gate is separate: only advice and a button, never changed by the tune itself.
                 let applied = self.tune_gate_before.is_some();
                 if let Some(gate) = t.gate.filter(|_| !applied).or(applied.then_some(self.controls.noise_gate_db)) {
-                    let text = if applied { format!("Гейт включён: порог {gate:.0} dB.") } else { format!("Гейт по желанию: порог {gate:.0} dB уберёт остаток между словами.") };
+                    let text = if applied { format!("Гейт включён: порог {gate:.0} dB.") } else { format!("Гейт {gate:.0} dB уберёт остаток между словами.") };
                     result = result.push(
                         row![
                             label(text, 12, DIM),
@@ -1572,28 +1637,19 @@ impl App {
                 (Ok(()), None) => label("Помолчите 4 секунды, потом скажите «раз, два, три, проверка связи»: Mic Noize найдёт самую мягкую силу, при которой фон пропадает, а голос не страдает, и запомнит её для этого микрофона.", 12, DIM).into(),
             },
         };
-        let (curve, chosen, current) = match &self.tune {
-            Some(t) => (t.curve.clone(), (t.phase == Phase::Done).then_some(t.chosen), (t.phase == Phase::Quiet).then(|| t.strength())),
-            None => (Vec::new(), None, None),
-        };
-        card(
-            column![
-                header,
-                row![
-                    // 3:2 keeps the chart near 300 px on a wide window and leaves room for both
-                    // listen buttons on one line in a narrow one.
-                    // The listen pair shows only while processing runs (it cannot play otherwise),
-                    // so an idle panel stays as short as the chart.
-                    container(if can_listen { column![left, listen].spacing(8) } else { column![left] }).width(Length::FillPortion(3)),
-                    container(tacho::tune_curve(curve, &tune::STEPS, chosen, current, tune::SILENT_DB)).width(Length::FillPortion(2)).max_width(300),
-                ]
-                .spacing(18)
-                .align_y(iced::Center),
+        // The chart is there only with something on it: a tune that runs or has run.
+        let middle: Element<'_, Msg> = match tune {
+            Some(t) => row![
+                // 3:2 keeps the chart near 300 px on a wide window.
+                container(left).width(Length::FillPortion(3)),
+                container(tacho::tune_curve(t.curve.clone(), &tune::STEPS, (t.phase == Phase::Done).then_some(t.chosen), (t.phase == Phase::Quiet).then(|| t.strength()), tune::SILENT_DB)).width(Length::FillPortion(2)).max_width(300),
             ]
-            .spacing(10),
-        )
-        .padding([12, 16])
-        .into()
+            .spacing(18)
+            .align_y(iced::Center)
+            .into(),
+            None => left,
+        };
+        card(column![header, middle].push(details).spacing(8)).padding([if tune.is_some() { 8 } else { 12 }, 16]).into()
     }
 
     /// Что слышите вы: processing of the sound you hear, opened from the gear.
@@ -3835,6 +3891,129 @@ mod tests {
         }
         assert!(over_budget.is_empty(), "stages exceeding the frame budget: {over_budget:?}");
     }
+    /// A tune brought to `phase` by a pretend engine: a −50 dB room, the residual per strength, and
+    /// a clean 220 Hz voice that the denoiser passes untouched.
+    fn tune_at(phase: tune::Phase) -> tune::Tune {
+        let residual = |s: u8| [-52.0_f32, -58.0, -63.0, -67.0, -71.0, -74.0, -76.0, -78.0, -80.0, -82.0][tune::STEPS.iter().position(|&x| x == s).unwrap()];
+        let amp = |db: f32| 10f32.powf(db / 20.0);
+        let now = Instant::now();
+        let mut t = now - if phase == tune::Phase::Quiet { Duration::from_millis(1600) } else { Duration::from_secs(20) };
+        let mut tune = tune::Tune::new(0.4, t);
+        while t < now && (tune.phase == tune::Phase::Quiet || (phase == tune::Phase::Done && tune.running())) {
+            t += Duration::from_millis(50);
+            let speaking = tune.phase == tune::Phase::Voice;
+            let level = amp(if speaking { -20.0 } else { -50.0 });
+            if let Some(need) = tune.feed(t, level, level) {
+                let (input, processed): (Vec<f32>, Vec<f32>) = (0..need.samples)
+                    .map(|i| {
+                        let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                        if speaking {
+                            let v = 0.1 * (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin() + sign * amp(-50.0);
+                            (v, v)
+                        } else {
+                            (sign * amp(-50.0), sign * amp(residual(need.strength)))
+                        }
+                    })
+                    .unzip();
+                tune.analyze(t, need, &input, &processed, 0);
+            }
+        }
+        if phase == tune::Phase::Voice {
+            tune.phase_started = now - Duration::from_millis(1200);
+            tune.level = -20.0;
+        }
+        assert_eq!(tune.phase, phase);
+        tune
+    }
+    /// The longest result: two warnings, a step back for the voice, the gate advice.
+    fn worst_tune() -> tune::Tune {
+        let mut tune = tune_at(tune::Phase::Done);
+        tune.kinds = vec!["гул сети 50 Гц", "шипение"];
+        tune.voices = vec![
+            tune::Voice { strength: 100, frames: 99, drop: 9.0, sibilants: 9.0, hash: 9.0, pulse: 9.0, level: -45.0, peak: -10.0, quiet_syllables: -50.0 },
+            tune::Voice { strength: tune.chosen, frames: 99, level: -45.0, peak: -10.0, ..Default::default() },
+        ];
+        tune.gate = Some(-58.0);
+        assert_eq!(tune.warnings().len(), 2);
+        tune
+    }
+    /// How much taller the page is than its viewport in a window of this size.
+    fn page_overflow(app: &App, window: Size) -> f32 {
+        struct Overflow(f32);
+        impl Operation for Overflow {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn scrollable(&mut self, id: Option<&Id>, bounds: iced::Rectangle, content: iced::Rectangle, _: iced::Vector, _: &mut dyn operation::Scrollable) {
+                if id == Some(&Id::new("body")) {
+                    self.0 = content.height - bounds.height;
+                }
+            }
+        }
+        let renderer = iced::Renderer::new(tacho::UI, iced::Pixels(14.0));
+        let mut element = app.view(window::Id::unique());
+        let mut tree = iced::advanced::widget::Tree::empty();
+        tree.diff(element.as_widget());
+        let layout = element.as_widget_mut().layout(&mut tree, &renderer, &iced::advanced::layout::Limits::new(Size::ZERO, window));
+        let mut overflow = Overflow(f32::NAN);
+        element.as_widget_mut().operate(&mut tree, iced::advanced::Layout::new(&layout), &renderer, &mut overflow);
+        overflow.0
+    }
+    /// The rule for every page but Саундпад: no state of «Шумодав» needs scrolling in the smallest
+    /// and the default window.
+    #[test]
+    fn main_page_never_scrolls() {
+        for font in tacho::UI_FONTS {
+            iced_tiny_skia::graphics::text::font_system().write().unwrap().load_font(std::borrow::Cow::Borrowed(font));
+        }
+        let (mut app, _) = App::from_settings(Settings::for_test("")).unwrap().unwrap();
+        app.inputs = vec![Device { id: "mic".into(), name: "Microphone (HyperX QuadCast S)".into() }];
+        app.input = app.inputs.first().cloned();
+        app.outputs = vec![Device { id: "TAG".into(), name: "Mic Noize Microphone".into() }];
+        app.output = app.outputs.first().cloned();
+        let failed = |reason: &str| {
+            let mut t = tune_at(tune::Phase::Quiet);
+            t.phase = tune::Phase::Failed(reason.into());
+            t
+        };
+        let mut tunes = vec![
+            ("idle", None),
+            ("quiet", Some(tune_at(tune::Phase::Quiet))),
+            ("voice", Some(tune_at(tune::Phase::Voice))),
+            ("done", Some(tune_at(tune::Phase::Done))),
+            ("done-worst", Some(worst_tune())),
+            ("failed", Some(failed("Не получилось поймать тишину: вокруг слышны голос или звуки. Помолчите и попробуйте ещё раз."))),
+        ];
+        // The longest reason the engine gives.
+        let long = "Нет модели NVIDIA для NVIDIA GeForce RTX 4070 Laptop GPU (ada): перезапустите Mic Noize, чтобы докачать её";
+        (app.gpu, app.models_present) = (Ok(("ada".into(), "NVIDIA GeForce RTX 4070".into())), false);
+        let error = "Прослушивание: устройство Windows по умолчанию недоступно, выберите другое и повторите";
+        let mut bad = vec![];
+        for (tune_name, tune) in &mut tunes {
+            app.tune = tune.take();
+            for (state, denoiser) in [(0, 0), (3, 1), (3, 2), (3, 3), (3, 4)] {
+                (app.snapshot.state, app.denoiser) = (state, (denoiser, long.into()));
+                for intensity in [0.4, 1.5] {
+                    app.controls.intensity = intensity;
+                    for route in [false, true] {
+                        app.route_open = route;
+                        for (extra, message, setup, panel) in [("", "", "", false), ("error", error, "", false), ("setup", "", "модели NVIDIA для ada: timed out", false), ("setup+error", error, "модели NVIDIA для ada: timed out", false), ("headphones", "", "", true), ("headphones+error", error, "", true)] {
+                            (app.message, app.setup_error, app.headphone_page, app.core_present, app.driver_ready) = (message.into(), setup.into(), panel, true, true);
+                            app.headphone_message = if panel { "Headphone host rejected request; see results/tag-headphones.log".into() } else { String::new() };
+                            for window in [Size::new(960.0, 680.0), Size::new(1040.0, 740.0)] {
+                                let over = page_overflow(&app, window);
+                                assert!(over.is_finite());
+                                if over > 0.0 {
+                                    bad.push(format!("{over:>6.1} px at {}: tune {tune_name}, engine {state}/{denoiser}, {intensity}, route {route}, {extra}", window.width));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} states scroll:\n{}", bad.len(), bad.join("\n"));
+    }
     #[test]
     #[ignore]
     fn design_snapshots() {
@@ -3986,17 +4165,24 @@ mod tests {
             render(&app, "gate-small-2x");
             return;
         }
+        // Шумодав must fit both the default and the smallest window: `name` and `name-min`.
+        let both = |app: &App, name: &str| {
+            render(app, name);
+            window.set((960.0, 680.0));
+            render(app, &format!("{name}-min"));
+            window.set((1040.0, 740.0));
+        };
         app.controls.intensity = 0.99;
-        render(&app, "main");
+        both(&app, "main");
         app.controls.intensity = 1.35;
         app.route_open = true;
-        render(&app, "main-red");
+        both(&app, "main-red");
         app.controls.intensity = 0.99;
         app.route_open = false;
         app.headphone_page = true;
-        render(&app, "headphones");
+        both(&app, "headphones");
         app.headphone_message = "Headphone host rejected request; see results/tag-headphones.log".into();
-        render(&app, "headphones-no-line");
+        both(&app, "headphones-no-line");
         {
             // «by ARKANOID» hovered: the window glitches.
             let page = app.headphone_page;
@@ -4045,68 +4231,34 @@ mod tests {
             // «Подбор под микрофон»: idle, the quiet sweep half way, the spoken check, the result.
             app.snapshot.state = 2;
             app.denoiser.0 = 1;
-            render(&app, "tune-idle");
-            let residual = |s: u8| [-52.0_f32, -58.0, -63.0, -67.0, -71.0, -74.0, -76.0, -78.0, -80.0, -82.0][tune::STEPS.iter().position(|&x| x == s).unwrap()];
-            let amp = |db: f32| 10f32.powf(db / 20.0);
-            // A pretend engine for the snapshots: a −50 dB room, the residual per strength, and a
-            // clean 220 Hz voice that the denoiser passes untouched.
-            let pretend = |tune: &mut tune::Tune, t: Instant, speaking: bool| {
-                let level = if speaking { amp(-20.0) } else { amp(-50.0) };
-                if let Some(need) = tune.feed(t, level, level) {
-                    let (input, processed): (Vec<f32>, Vec<f32>) = (0..need.samples)
-                        .map(|i| {
-                            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
-                            if speaking {
-                                let v = 0.1 * (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin() + sign * amp(-50.0);
-                                (v, v)
-                            } else {
-                                (sign * amp(-50.0), sign * amp(residual(need.strength)))
-                            }
-                        })
-                        .unzip();
-                    tune.analyze(t, need, &input, &processed, 0);
-                }
-            };
-            let start = Instant::now() - Duration::from_millis(1600);
-            let mut sweep = tune::Tune::new(0.4, start);
-            let mut t = start;
-            while sweep.phase == tune::Phase::Quiet && t < Instant::now() {
-                t += Duration::from_millis(50);
-                pretend(&mut sweep, t, false);
-            }
-            app.tune = Some(sweep);
-            render(&app, "tune-quiet");
+            both(&app, "tune-idle");
+            app.tune = Some(tune_at(tune::Phase::Quiet));
+            both(&app, "tune-quiet");
             if let Some(sweep) = app.tune.as_mut() {
                 sweep.heard_at = Some(Instant::now());
                 sweep.level = -24.0;
             }
-            render(&app, "tune-quiet-sound");
-            let mut voice = tune::Tune::new(0.4, Instant::now() - Duration::from_secs(10));
-            let mut t = Instant::now() - Duration::from_secs(10);
-            while voice.phase == tune::Phase::Quiet {
-                t += Duration::from_millis(50);
-                pretend(&mut voice, t, false);
-            }
-            voice.phase_started = Instant::now() - Duration::from_millis(1200);
-            voice.level = -20.0;
-            app.tune = Some(voice);
-            render(&app, "tune-voice");
-            let mut done = tune::Tune::new(0.4, Instant::now() - Duration::from_secs(20));
-            let mut t = Instant::now() - Duration::from_secs(20);
-            while done.running() {
-                t += Duration::from_millis(50);
-                let speaking = done.phase == tune::Phase::Voice;
-                pretend(&mut done, t, speaking);
-            }
-            app.tune = Some(done);
-            render(&app, "tune-done");
+            both(&app, "tune-quiet-sound");
+            app.tune = Some(tune_at(tune::Phase::Voice));
+            both(&app, "tune-voice");
+            app.tune = Some(tune_at(tune::Phase::Done));
+            both(&app, "tune-done");
+            app.tune = Some(worst_tune());
+            (app.focus, app.focus_visible) = (focus::effects::TUNE_GATE, true);
+            both(&app, "tune-done-worst");
+            (app.focus, app.focus_visible) = (focus::NONE, false);
             // No NVIDIA: the strength sliders end at 100 %, a saved 150 % included.
             (app.tune, app.denoiser) = (None, (3, "нет подходящей видеокарты".into()));
             let saved = std::mem::replace(&mut app.controls.intensity, 1.5);
-            render(&app, "main-processor");
-            window.set((960.0, 680.0));
-            render(&app, "main-processor-min");
-            window.set((1040.0, 740.0));
+            both(&app, "main-processor");
+            // The models broke off and an error is on top of it, the voice runs on the processor.
+            app.setup_error = "модели NVIDIA для ada: timed out".into();
+            let gpu = std::mem::replace(&mut app.gpu, Ok(("ada".into(), "NVIDIA GeForce RTX 4070".into())));
+            (app.core_present, app.models_present) = (true, false);
+            both(&app, "main-processor-models-failed");
+            app.message = "Прослушивание: устройство Windows по умолчанию недоступно".into();
+            both(&app, "main-processor-error");
+            (app.message, app.setup_error, app.gpu) = (String::new(), String::new(), gpu);
             app.controls.intensity = saved;
             (app.tune, app.snapshot.state, app.denoiser.0) = (None, 0, 0);
             app.headphone_page = true;
@@ -4150,7 +4302,7 @@ mod tests {
             app.setup_error.clear();
             render(&app, "setup-driver");
             window.set((960.0, 680.0));
-            render(&app, "setup-driver-smallest-window");
+            render(&app, "setup-driver-min");
             window.set((1040.0, 740.0));
             app.driver_installing = true;
             render(&app, "setup-driver-installing");

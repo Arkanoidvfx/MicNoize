@@ -2015,6 +2015,14 @@ impl App {
     fn setup_visible(&self) -> bool {
         self.setup_pending() || self.start_blocked()
     }
+    /// The setup card takes the meters' place on Шумодав: without a running voice they show nothing.
+    fn setup_blocks(&self) -> bool {
+        self.setup_visible() && !matches!(self.snapshot.state, 2 | 3)
+    }
+    /// The tune on the page; its result waits while setup blocks the voice.
+    fn shown_tune(&self) -> Option<&tune::Tune> {
+        self.tune.as_ref().filter(|_| !self.setup_blocks())
+    }
     fn expected_device_wait(&self, error: &str) -> bool {
         transient_device_failure(error)
             && (!self.core_present || self.core_installing || !self.driver_ready || self.driver_installing
@@ -3228,11 +3236,20 @@ impl App {
             }
             Msg::HeadphonePanel(open) => {
                 self.headphone_page = open;
+                // The panel hangs under the gear, which the unfolded route covers.
+                self.route_open &= !open;
                 if !open && (focus::headphones::TOGGLE..=focus::headphones::REVERSE).contains(&self.focus) {
                     self.focus = focus::effects::HEADPHONE_GEAR;
                 }
             }
-            Msg::RouteToggle => self.route_open = !self.route_open,
+            Msg::RouteToggle => {
+                self.route_open = !self.route_open;
+                self.headphone_page = false;
+                // The keyboard may not stay on a picker it covers.
+                if [focus::effects::INPUT, focus::headphones::OUTPUT, focus::effects::HEADPHONE_GEAR].contains(&self.focus) {
+                    self.focus = focus::effects::ROUTE;
+                }
+            }
             Msg::ReverseWord(word) => self.reverse_word = word.chars().take(12).collect(),
             Msg::PointerDown => {
                 self.focus_visible = false;
@@ -3260,6 +3277,7 @@ impl App {
                 self.soundpad_page = page == 4;
                 // Page 3 is no longer a page: the headphone panel opens over Шумодав.
                 self.headphone_page = page == 3;
+                self.route_open &= !self.headphone_page;
                 self.logs_page = page == 5;
                 self.logs_copied = false;
                 self.details = page == 2;
@@ -5022,7 +5040,9 @@ live:{}", self.engine.session_report());
                 if !self.setup_pending() && self.start_blocked() && (self.inputs.is_empty() || self.input.is_some()) {
                     items.push(SETUP_SETTINGS);
                 }
-                items.extend([INPUT, focus::headphones::OUTPUT, HEADPHONE_GEAR]);
+                if !self.route_open {
+                    items.extend([INPUT, focus::headphones::OUTPUT, HEADPHONE_GEAR]);
+                }
                 if self.headphone_page {
                     use focus::headphones::*;
                     items.extend([TOGGLE, NOISE, INTENSITY, VOLUME, PITCH, REVERSE]);
@@ -5030,15 +5050,20 @@ live:{}", self.engine.session_report());
                         items.push(LINES);
                     }
                 }
-                items.extend([ROUTE, NOISE_GATE, GATE_HOLD, INTENSITY, NOISE_BIND, ALT_INTENSITY, TUNE]);
-                if let Some(t) = self.tune.as_ref().filter(|t| t.phase == tune::Phase::Done) {
+                items.push(ROUTE);
+                if !self.setup_blocks() {
+                    items.extend([NOISE_GATE, GATE_HOLD]);
+                }
+                items.extend([INTENSITY, NOISE_BIND, ALT_INTENSITY]);
+                if matches!(self.snapshot.state, 2 | 3) {
+                    items.extend([TUNE_LISTEN, TUNE_LISTEN_RAW]);
+                }
+                items.push(TUNE);
+                if let Some(t) = self.shown_tune().filter(|t| t.phase == tune::Phase::Done) {
                     items.push(TUNE_UNDO);
                     if t.gate.is_some() || self.tune_gate_before.is_some() {
                         items.push(TUNE_GATE);
                     }
-                }
-                if matches!(self.snapshot.state, 2 | 3) {
-                    items.extend([TUNE_LISTEN, TUNE_LISTEN_RAW]);
                 }
                 items.extend(tabs);
                 items
@@ -7185,12 +7210,25 @@ sounds=119:80:boom.wav	121:30:airhorn.mp3.wav",
             assert_eq!(app.focus, expected);
         }
         app.snapshot.state = 3;
-        app.focus = 110;
-        for expected in [111, 115, 40] {
+        app.focus = 37;
+        for expected in [111, 115, 110, 40] {
             let _ = app.key(Key::Named(Named::Tab), Modifiers::empty(), false);
             assert_eq!(app.focus, expected, "listen buttons join the order while running");
         }
         app.snapshot.state = stopped;
+        // The unfolded route takes the pickers' place, in the Tab order too; the gear's panel folds it.
+        app.focus = 82;
+        let _ = app.key(Key::Named(Named::Enter), Modifiers::empty(), false);
+        assert!(app.route_open);
+        app.focus = focus::GUIDE;
+        let _ = app.key(Key::Named(Named::Tab), Modifiers::empty(), false);
+        assert_eq!(app.focus, 82);
+        let _ = app.update(Msg::HeadphonePanel(true));
+        assert!(app.headphone_page && !app.route_open);
+        app.focus = 35;
+        let _ = app.update(Msg::RouteToggle);
+        assert!(!app.headphone_page && app.route_open && app.focus == 82, "no arrow may switch a hidden microphone");
+        let _ = app.update(Msg::RouteToggle);
         // The gear opens the headphone panel in place and its controls join the order.
         app.focus = 81;
         let _ = app.key(Key::Named(Named::Enter), Modifiers::empty(), false);
