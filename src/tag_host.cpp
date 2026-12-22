@@ -166,11 +166,13 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR arguments,int) {
         std::atomic<ULONGLONG> dispatchPulse=mic::tagAwakeMilliseconds();
         std::atomic<bool> headphoneFailed=false;
         std::jthread watchdog([&](std::stop_token token){
-            bool previousHeadphoneFailure=false;
+            bool previousHeadphoneFailure=false,previousSilence=false;
             bool missing=false;ULONGLONG retryRecoveryAt=0;
             while(!token.stop_requested() && WaitForSingleObject(stop.h,1000)==WAIT_TIMEOUT) {
                 const bool failed=headphoneFailed;
                 if(failed!=previousHeadphoneFailure){logHost(failed?"Headphone client failed; microphone host remains active":"Headphone client recovered");previousHeadphoneFailure=failed;}
+                const bool silent=endpoint.silence()>15000;
+                if(silent!=previousSilence){logHost(silent?"Windows Audio does not answer; microphone stays active":"Windows Audio answers again");previousSilence=silent;}
                 const bool dispatcherHung=mic::tagAwakeMilliseconds()-dispatchPulse.load()>15000;
                 if(dispatcherHung || !endpoint.responsive()) {
                     logHost(dispatcherHung?"Host dispatcher hung; exiting for scheduled recovery":"Host endpoint controller hung; exiting for scheduled recovery");

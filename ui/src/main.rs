@@ -3639,6 +3639,10 @@ impl App {
                 }
             }
             Msg::EffectDetails(i) => {
+                // The settings cover the row's keys: do not go on catching one unseen.
+                if self.binding.is_some() {
+                    let _ = self.update(Msg::CancelBind);
+                }
                 self.effect_details = if self.effect_details == Some(i) { None } else { Some(i) };
                 self.focus = focus::effects::DETAIL_BASE + i;
             }
@@ -5186,8 +5190,20 @@ live:{}", self.engine.session_report());
                 use focus::effects::*;
                 let discord = |effect| DISCORD_BIND_BASE + effect;
                 // The group switch, then only the rows of the shown group.
-                let mut items = vec![GROUP_BASE, GROUP_BASE + 1];
+                let mut items = vec![];
+                if self.phrase_state != 0 {
+                    items.push(CANCEL_PHRASE);
+                }
+                items.extend([GROUP_BASE, GROUP_BASE + 1]);
                 for &row in EFFECT_GROUPS[self.effects_group] {
+                    // Open settings stand in place of the row's slider and keys.
+                    if self.effect_details == Some(row) {
+                        items.push(DETAIL_BASE + row);
+                        if row == 1 { items.push(PITCH); }
+                        let options: &[usize] = match row { 5=>&[1,2,3],8=>&[8,9,11],_=>&[] };
+                        items.extend(options.iter().map(|&i| OPTION_BASE + i));
+                        continue;
+                    }
                     items.extend(match row {
                         0 => vec![OVERLOAD, BOOST, BOOST_BIND, discord(0)],
                         1 => vec![DETAIL_BASE + 1, OPTION_BASE + 12, PITCH_BIND, discord(1)],
@@ -5196,14 +5212,6 @@ live:{}", self.engine.session_report());
                         4 => vec![REVERSE_WORD, REVERSE_BIND, discord(4)],
                         _ => vec![DETAIL_BASE + row, OPTION_BASE + [0, 4, 5, 10][row - 5], NEW_MIC_BIND_BASE + row - 5, NEW_DISCORD_BIND_BASE + row - 5],
                     });
-                    if self.effect_details == Some(row) {
-                        if row == 1 { items.push(PITCH); }
-                        let options: &[usize] = match row { 5=>&[1,2,3],8=>&[8,9,11],_=>&[] };
-                        items.extend(options.iter().map(|&i| OPTION_BASE + i));
-                    }
-                }
-                if self.phrase_state != 0 {
-                    items.push(CANCEL_PHRASE);
                 }
                 items.extend([MONITOR, MONITOR_BIND, EFFECTS_MONITOR, BOOST_MONITOR, DISCORD_VOLUME, REPLAY_BIND]);
                 for i in 0..self.clips.len() {
@@ -5929,6 +5937,9 @@ mod controller_tests {
         app.effects_page=true;
         app.window=Some(App::open(1.0,None).0);
         app.focus=focus::effects::DETAIL_BASE+5;
+        let _=app.key(keyboard::Key::Named(keyboard::key::Named::Tab),keyboard::Modifiers::empty(),false);
+        assert_eq!(app.focus,focus::effects::OPTION_BASE+1,"open settings replace the row's slider and keys");
+        let _=app.update(Msg::EffectDetails(5));
         let _=app.key(keyboard::Key::Named(keyboard::key::Named::Tab),keyboard::Modifiers::empty(),false);
         assert_eq!(app.focus,focus::effects::OPTION_BASE);
     }

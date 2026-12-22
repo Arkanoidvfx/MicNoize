@@ -21,6 +21,10 @@ struct TagRecoveryBudget {
 constexpr unsigned tagCrashDelay(unsigned earlier,bool exited) {
     return !exited || earlier>=2?60000u:earlier?15000u:2000u;
 }
+// How long the host's thread that calls Windows Audio may stay silent. A disk stall can hold Windows
+// Audio for minutes; once the microphone is bound at 100 %, sound does not need that thread, and a
+// restart would only take the device away from every app.
+constexpr ULONGLONG tagControllerPatience(bool bound) {return bound?300000:15000;}
 inline bool tagTransientStartup(std::string_view error) {
     return error.find("0x80070490")!=error.npos || error.find("0x8007048F")!=error.npos ||
         error.find("0x80070015")!=error.npos;

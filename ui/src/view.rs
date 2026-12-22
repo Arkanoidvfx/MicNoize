@@ -685,8 +685,8 @@ impl App {
             self.main_view()
         };
         let mut page = column![].spacing(12).width(Length::Fill).height(Length::Fill);
-        // «Шумодав» has no room to grow: it shows the message in its title row (`title_notice`).
-        if !self.message.is_empty() && !self.page_main() {
+        // «Шумодав» and «Эффекты» have no room to grow: they show the message in their title row.
+        if !self.message.is_empty() && !self.page_main() && !self.effects_page {
             page = page.push(self.message_box(13, [9, 14]));
         }
         // The soundpad owns its own scrollable list (and the "body" id) so its toolbar and
@@ -1754,6 +1754,10 @@ impl App {
         )
         .padding([0, 13]);
         let mut rows = column![head].spacing(6);
+        let details = |i: usize, name: &'static str| -> Element<'_, Msg> {
+            let open = self.effect_details == Some(i);
+            action(medium(if open { "готово" } else { name }, 11, if open { ORANGE_DARK } else { DIM }), Msg::EffectDetails(i), self.focus == DETAIL_BASE + i, open).into()
+        };
         for &i in EFFECT_GROUPS[self.effects_group] {
             let activity = match i { 1 => Some((1u32 << 1, 1u32 << 6)), 5..=8 => Some((1u32 << (i + 5), 1u32 << (i + 9))), _ => None };
             let (name, glyph, sub, control, bind_focus, active): (&str, &str, Element<'_, Msg>, Element<'_, Msg>, usize, bool) = match i {
@@ -1781,7 +1785,7 @@ impl App {
                 1 => (
                     "Размер голоса",
                     glyph::VOICE,
-                    action(medium("тон", 11, DIM), Msg::EffectDetails(1), self.focus == DETAIL_BASE + 1, false).into(),
+                    details(1, "тон"),
                     column![
                         // The words name the ends of the scale: beside the number they ran into it.
                         row![label("крупнее", 11, DIM).width(Length::Fill), label("мельче", 11, DIM)]
@@ -1846,7 +1850,7 @@ impl App {
                 ),
                 5 => (
                     "Эхо", glyph::REPEAT,
-                    action(medium("настроить", 11, DIM), Msg::EffectDetails(5), self.focus == DETAIL_BASE + 5, false).into(),
+                    details(5, "настроить"),
                     column![label("Интервал повторов", 11, DIM),
                         frame(tacho(60.0..=2000.0, self.controls.effects.echo_delay_ms as f32,
                             |v| Msg::EffectOption(0, v), clock).default(500.0).compact()
@@ -1857,7 +1861,7 @@ impl App {
                 ),
                 6 => (
                     "Застревание", glyph::REPEAT,
-                    action(medium("как работает", 11, DIM), Msg::EffectDetails(6), self.focus == DETAIL_BASE + 6, false).into(),
+                    details(6, "как работает"),
                     frame(tacho(50.0..=300.0, self.controls.effects.stutter_ms as f32,
                         |v| Msg::EffectOption(4, v), clock).default(120.0).compact()
                         .format(|v| format!("{v:.0} мс")), self.ring(self.focus == OPTION_BASE + 4)),
@@ -1865,7 +1869,7 @@ impl App {
                 ),
                 _ => (
                     "AutoTune", glyph::NOTE,
-                    action(medium("тональность", 11, DIM), Msg::EffectDetails(8), self.focus == DETAIL_BASE + 8, false).into(),
+                    details(8, "тональность"),
                     // Mirrored like «Замедление»: the instant robot tune is the strongest, on the right.
                     frame(tacho(-150.0..=0.0, -(self.controls.effects.tune_speed_ms as f32),
                         |v| Msg::EffectOption(10, -v), clock).default(0.0).compact()
@@ -1886,7 +1890,7 @@ impl App {
                     150.0,
                 )
             };
-            let line = grid(
+            let mark =
                 container(icon(glyph, 16, if active { ORANGE } else { Color::from_rgb8(0xCF, 0xCB, 0xC2) }))
                     .width(36)
                     .height(36)
@@ -1895,13 +1899,13 @@ impl App {
                         background: Some((if active { Color { a: 0.14, ..ORANGE } } else { Color::from_rgb8(0x25, 0x26, 0x2A) }).into()),
                         border: Border { radius: 8.0.into(), ..Border::default() },
                         ..Default::default()
-                    })
-                    .into(),
-                column![bold(name, 14, INK), sub].spacing(2).into(),
-                control,
-                binding(false),
-                binding(true),
-            );
+                    });
+            let title = column![bold(name, 14, INK), sub].spacing(2);
+            let line = if self.effect_details == Some(i) {
+                row![mark, title.width(128), container(self.effect_detail(i)).width(Length::Fill)].spacing(14).align_y(iced::Center)
+            } else {
+                grid(mark.into(), title.into(), control, binding(false), binding(true))
+            };
             rows = rows.push(
                 container(line)
                     .padding([8, 12])
@@ -1912,9 +1916,6 @@ impl App {
                         ..Default::default()
                     }),
             );
-            if self.effect_details == Some(i) {
-                rows = rows.push(self.effect_detail(i));
-            }
         }
         // Values mirror mic::PhraseEffect::State in src/effects.hpp: 1/2 record slow/fast,
         // 3/4 play slow/fast, 5/6 tail capture, 7/8 limit reached, 9 record reverse,
@@ -1927,36 +1928,37 @@ impl App {
             7 | 8 | 11 => "Записано 10 с · отпустите хоткей".into(),
             _ => String::new(),
         };
-        if self.phrase_state != 0 {
-            rows = rows.push(
-                row![
-                    label(status, 12, ORANGE).width(Length::Fill),
-                    action(medium("Отмена", 12, INK), Msg::CancelPhrase, self.focus == CANCEL_PHRASE, false),
-                ]
-                .spacing(8)
-                .align_y(iced::Center),
-            );
-        }
-        // A closed Discord is no fault: its hotkeys just have nothing to catch. The engine keeps
-        // looking for it, and the note came and went with every try.
-        if self.discord_state == 3 && !self.discord_message.contains("Откройте приложение Discord") {
-            rows = rows.push(label(&self.discord_message, 12, RED));
-        }
+        // Beside the title, one at a time: under the rows each of these pushed the page past the window.
+        let notice: Element<'_, Msg> = if self.phrase_state != 0 {
+            row![
+                label(status, 12, ORANGE).width(Length::Fill),
+                action(medium("Отмена", 12, INK), Msg::CancelPhrase, self.focus == CANCEL_PHRASE, false),
+            ]
+            .spacing(8)
+            .align_y(iced::Center)
+            .into()
+        } else if !self.message.is_empty() {
+            self.message_box(12, [4, 10]).into()
+        } else if self.discord_state == 3 && !self.discord_message.contains("Откройте приложение Discord") {
+            // A closed Discord is no fault: its hotkeys just have nothing to catch. The engine keeps
+            // looking for it, and the note came and went with every try.
+            label(&self.discord_message, 12, RED).into()
+        } else {
+            Space::new().into()
+        };
         let full_monitor = if self.monitor_all && !self.monitor_raw { self.monitor } else { 0 };
         let can_monitor = !self.busy && !self.quitting && matches!(self.snapshot.state, 2 | 3);
         let monitor_note = if self.monitor_all && self.monitor_raw && matches!(self.monitor, 1 | 2) {
-            "Сейчас слышен микрофон без шумодава; режим эффектов сохранён."
-        } else if self.monitor_all && matches!(self.monitor, 1 | 2) {
-            "Сейчас слышен весь голос; режим эффектов сохранён."
+            "слышен сырой микрофон"
         } else if self.effect_monitoring() && self.monitor == 1 {
-            "Подключение наушников…"
+            "подключение…"
         } else if self.effect_monitoring() && self.monitor == 3 {
-            "Ошибка прослушивания — см. сообщение сверху."
+            "нет звука"
         } else {
             ""
         };
-        let mut hear = column![
-            heading_row(glyph::HEADPHONES, "Слышать себя", Space::new().into()),
+        let hear = column![
+            heading_row(glyph::HEADPHONES, "Слышать себя", label(monitor_note, 11, FAINT).into()),
             row![
                 action(
                     label(
@@ -1988,11 +1990,8 @@ impl App {
             .align_y(iced::Center),
         ]
         .spacing(8);
-        if !monitor_note.is_empty() {
-            hear = hear.push(label(monitor_note, 11, FAINT));
-        }
         let discord = column![
-            heading_row(glyph::VOLUME, "Громкость эффектов", label("ваш голос не трогает", 11, FAINT).into()),
+            heading_row(glyph::VOLUME, "Громкость эффектов", label("голос не меняет", 11, FAINT).into()),
             frame(
                 tacho(0.0..=DISCORD_VOLUME_MAX_PERCENT, discord_volume_percent(self.controls.discord_volume), Msg::DiscordVolume, clock)
                     .default(100.0)
@@ -2013,7 +2012,12 @@ impl App {
             row![column![hear, discord].spacing(14).width(Length::FillPortion(100)), replay].spacing(24),
         )
         .padding([13, 16]);
-        column![row![title("Эффекты"), Space::new().width(Length::Fill), self.effect_groups()].align_y(iced::Center), rows, bottom].spacing(14).into()
+        column![
+            row![title("Эффекты"), container(notice).width(Length::Fill).max_height(56).clip(true), self.effect_groups()].spacing(14).align_y(iced::Center),
+            rows,
+            bottom,
+        ]
+        .spacing(14).into()
     }
 
     /// Whether effect row `i` is sounding now (from either source).
@@ -2073,6 +2077,8 @@ impl App {
             .into()
     }
 
+    /// A row's own settings, in place of its slider and keys, so opening them never lengthens the
+    /// page. The slots are as wide as the row's.
     fn effect_detail(&self, row: usize) -> Element<'_, Msg> {
         use focus::effects::OPTION_BASE;
         if row == 1 {
@@ -2081,22 +2087,18 @@ impl App {
                 .origin(0.0)
                 .compact()
                 .format(|v| format!("{v:+.0}"));
-            return card(row![
-                column![label("Тон", 11, DIM), frame(tone, self.ring(self.focus == focus::effects::PITCH))].spacing(4).width(Length::Fill),
-                caption("Размер меняет тембр, тон меняет высоту. Для великана: размер влево и тон вниз.").width(Length::Fill),
-            ].spacing(16).align_y(iced::Center)).padding([12, 16]).into();
+            return row![
+                column![label("Тон", 11, DIM), frame(tone, self.ring(self.focus == focus::effects::PITCH))].spacing(2).width(Length::Fill),
+                caption("Размер меняет тембр, тон меняет высоту. Для великана: размер влево и тон вниз.").width(314),
+            ].spacing(14).align_y(iced::Center).into();
         }
         let options: &[(usize, &str)] = match row {
             5 => &[(1, "Повторы"), (2, "Затухание"), (3, "Уровень")],
             8 => &[(8, "Тоника"), (9, "Гамма"), (11, "Сила")],
-            _ => &[],
+            _ => return caption("При нажатии берётся последний кусочек речи (от 50 до 300 мс) и повторяется до отпускания.").into(),
         };
-        if options.is_empty() {
-            return card(caption("При нажатии берутся последние 50–300 мс; фрагмент повторяется до отпускания."))
-                .padding([12, 16]).into();
-        }
-        let mut controls = row![].spacing(12);
-        for &(index, name) in options {
+        let mut controls = row![].spacing(14);
+        for (slot, &(index, name)) in options.iter().enumerate() {
             let (min, max) = super::engine::EffectOptions::RANGES[index];
             let knob = tacho(min as f32..=max as f32, self.controls.effects.value(index) as f32,
                 move |v| Msg::EffectOption(index, v), self.clock())
@@ -2104,16 +2106,14 @@ impl App {
                 .compact()
                 .format(move |v| match index {
                     8 => ["C","C♯","D","D♯","E","F","F♯","G","G♯","A","A♯","B"][(v.round() as usize).min(11)].into(),
-                    9 => ["Хроматика","Мажор","Минор","Пента"][(v.round() as usize).min(3)].into(),
-                    7 => format!("{v:+.0}"),
+                    9 => ["все","Мажор","Минор","Пента"][(v.round() as usize).min(3)].into(),
                     1 => format!("{v:.0}"),
-                    6 => format!("{v:.0} мс"),
                     _ => format!("{v:.0} %"),
                 });
             controls = controls.push(column![label(name, 11, DIM), frame(knob, self.ring(self.focus == OPTION_BASE + index))]
-                .spacing(4).width(Length::Fill));
+                .spacing(2).width(if slot == 0 { Length::Fill } else { Length::Fixed(150.0) }));
         }
-        card(controls).padding([12, 16]).into()
+        controls.into()
     }
 
     /// Reverse row: a practice word that turns around; click it to type your own.
@@ -4182,6 +4182,47 @@ mod tests {
         }
         assert!(bad.is_empty(), "{} states scroll:\n{}", bad.len(), bad.join("\n"));
     }
+    #[test]
+    fn effects_never_scroll() {
+        for font in tacho::UI_FONTS {
+            iced_tiny_skia::graphics::text::font_system().write().unwrap().load_font(std::borrow::Cow::Borrowed(font));
+        }
+        let (mut app, _) = App::from_settings(Settings::for_test("")).unwrap().unwrap();
+        app.effects_page = true;
+        let clips: Vec<Sound> = (0..6).map(|i| Sound {
+            name: format!("Запись 2026-09-25 14-2{i}-0{i} (mix).wav"), path: PathBuf::new(),
+            key: 0, volume: 100, played: 0, modified: 0, length: None, state: SoundState::Loaded(2.4),
+        }).collect();
+        app.discord_message = "Discord: захват звука процесса недоступен, проверьте версию Windows".into();
+        let error = "Прослушивание: устройство Windows по умолчанию недоступно, выберите другое и повторите";
+        let mut bad = vec![];
+        for (group, rows) in EFFECT_GROUPS.iter().enumerate() {
+            app.effects_group = group;
+            for details in std::iter::once(None).chain(rows.iter().filter(|&&i| i == 1 || i >= 5).map(|&i| Some(i))) {
+                app.effect_details = details;
+                for phrase in [0, 1, 10] {
+                    for discord in [0, 3] {
+                        for message in ["", error] {
+                            for (monitor, raw) in [(0, false), (3, false), (1, false), (2, true)] {
+                                for sounds in [vec![], clips.clone()] {
+                                    (app.phrase_state, app.discord_state, app.message, app.monitor, app.clips) = (phrase, discord, message.into(), monitor, sounds);
+                                    (app.monitor_all, app.monitor_raw, app.effects_monitor) = (raw, raw, true);
+                                    for window in [Size::new(960.0, 680.0), Size::new(1040.0, 740.0)] {
+                                        let over = page_overflow(&app, window);
+                                        assert!(over.is_finite());
+                                        if over > 0.0 {
+                                            bad.push(format!("{over:>6.1} px at {}: group {group}, details {details:?}, phrase {phrase}, discord {discord}, error {}, monitor {monitor}, clips {}", window.width, !message.is_empty(), app.clips.len()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} states scroll:\n{}", bad.len(), bad.join("\n"));
+    }
     /// Every state of «Настройки» and its two forms, with the longest texts they get.
     fn settings_states(app: &mut App, check: &mut dyn FnMut(&App, &str)) {
         app.details = true;
@@ -4599,6 +4640,19 @@ mod tests {
         app.effect_details = Some(5);
         window.set((960.0, 680.0));
         render(&app, "effects-min-echo-details");
+        for (row, name) in [(1, "effects-min-size-details"), (8, "effects-min-tune-details")] {
+            app.effect_details = Some(row);
+            render(&app, name);
+        }
+        (app.effects_group, app.effect_details) = (1, Some(6));
+        (app.phrase_state, app.phrase_seconds) = (1, 3.4);
+        render(&app, "effects-min-stutter-details");
+        (app.phrase_state, app.monitor, app.effects_monitor) = (0, 3, true);
+        app.message = "Прослушивание: устройство Windows по умолчанию недоступно, выберите другое и повторите".into();
+        render(&app, "effects-min-error");
+        (app.monitor, app.effects_monitor) = (0, false);
+        app.message.clear();
+        (app.effects_group, app.effect_details) = (0, Some(5));
         scale.set(2.0);
         render(&app, "effects-min-echo-details-200pct");
         scale.set(1.0);

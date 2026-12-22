@@ -38,6 +38,7 @@ public:
     TagEndpointGuard(const TagEndpointGuard&)=delete;
     TagEndpointGuard& operator=(const TagEndpointGuard&)=delete;
     bool ready() const;
+    ULONGLONG silence() const; // Awake milliseconds since the controller last reported.
     bool responsive() const;
 };
 }

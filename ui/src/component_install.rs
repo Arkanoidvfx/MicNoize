@@ -59,7 +59,15 @@ fn directory(path: &Path) -> Result<bool, String> {
 }
 fn move_dir(from: &Path, to: &Path) -> Result<(), String> {
     fs::create_dir_all(to.parent().ok_or("У каталога нет родителя")?).map_err(|e| io(to, e))?;
-    fs::rename(from, to).map_err(|e| format!("{} -> {}: {e}", from.display(), to.display()))?;
+    // An antivirus or indexer still reading a fresh file refuses the move for a moment.
+    let mut tries = 0;
+    while let Err(e) = fs::rename(from, to) {
+        tries += 1;
+        if e.kind() != std::io::ErrorKind::PermissionDenied || tries == 20 {
+            return Err(format!("{} -> {}: {e}", from.display(), to.display()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     checkpoint();
     Ok(())
 }

@@ -637,6 +637,7 @@ static void protocolTest() {
         for(;now<fight+6*601000;now+=500) taken+=claim.take(now);
         require(taken>=6 && taken<=11,"After a fight the guard tries once per pause");
         require(mic::tagCrashDelay(0,true)==2000 && mic::tagCrashDelay(1,true)==15000 && mic::tagCrashDelay(2,true)==60000 && mic::tagCrashDelay(0,false)==60000,"Host restart backoff");
+        require(mic::tagControllerPatience(true)>=240000 && mic::tagControllerPatience(false)==15000,"A bound microphone outlives a four-minute Windows Audio stall");
     }
     {
         GUID generation{},old{};CoCreateGuid(&generation);CoCreateGuid(&old);

@@ -160,7 +160,7 @@ bool readTagEndpointStatus(TagEndpointStatus& result) {
        !std::isfinite(result.compensation) || result.compensation<=0 ||
        (result.ready && (!result.pid || !result.line || result.hostId==GUID_NULL || !result.endpoint[0])))
         throw std::runtime_error("TAG endpoint status version/size mismatch");
-    if(!tagEndpointHostAlive(result) || GetTickCount64()-result.checkedAt>2500)result.ready=0;
+    if(!tagEndpointHostAlive(result) || GetTickCount64()-result.checkedAt>tagControllerPatience(true))result.ready=0;
     return true;
 }
 struct TagEndpointGuard::Impl {
@@ -168,12 +168,11 @@ struct TagEndpointGuard::Impl {
     TagEndpointStatus* mapped=nullptr;
     TagEndpointStatus status;
     std::atomic<bool> healthy=false;
-    std::atomic<ULONGLONG> pulse=0;
     std::atomic<ULONGLONG> awakePulse=tagAwakeMilliseconds();
     std::jthread worker;
     void publish() {
         awakePulse=tagAwakeMilliseconds();
-        status.checkedAt=GetTickCount64();pulse=status.checkedAt;
+        status.checkedAt=GetTickCount64();
         const auto wait=WaitForSingleObject(mutex.h,100);
         if(wait!=WAIT_OBJECT_0 && wait!=WAIT_ABANDONED)throw std::runtime_error("TAG endpoint publisher lock timeout");
         // If the publisher dies while holding the mutex, an abandoned reader must
@@ -239,7 +238,8 @@ struct TagEndpointGuard::Impl {
                         logControl("External volume/mute change; restored virtual microphone to 100% and unmuted");lastVolumeLog=GetTickCount64();
                     }
                 }catch(const std::exception& error) {
-                    healthy=false;status.ready=0;strncpy_s(status.error,error.what(),_TRUNCATE);publish();
+                    healthy=false;status.ready=0;strncpy_s(status.error,error.what(),_TRUNCATE);
+                    try{publish();}catch(...){} // The next pass publishes again; never end the controller here.
                     if(previousError!=error.what()){logControl(error.what());previousError=error.what();}
                     detach();
                     if(registered){enumerator->UnregisterEndpointNotificationCallback(notify);registered=false;}enumerator.Reset();
@@ -254,6 +254,7 @@ struct TagEndpointGuard::Impl {
 };
 TagEndpointGuard::TagEndpointGuard(const std::wstring& driverInterface,const std::wstring& ksName,unsigned line,const GUID& host):impl_(std::make_unique<Impl>(driverInterface,ksName,line,host)){}
 TagEndpointGuard::~TagEndpointGuard()=default;
-bool TagEndpointGuard::ready()const{return impl_->healthy.load() && GetTickCount64()-impl_->pulse.load()<2500;}
-bool TagEndpointGuard::responsive()const{return tagAwakeMilliseconds()-impl_->awakePulse.load()<15000;}
+bool TagEndpointGuard::ready()const{return impl_->healthy.load() && silence()<tagControllerPatience(true);}
+ULONGLONG TagEndpointGuard::silence()const{return tagAwakeMilliseconds()-impl_->awakePulse.load();}
+bool TagEndpointGuard::responsive()const{return silence()<tagControllerPatience(impl_->healthy.load());}
 }
