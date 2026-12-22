@@ -501,14 +501,6 @@ fn meter<'a>(level: f32, color: Color, seek: bool) -> Element<'a, Msg> {
 /// The hero recording's bars, as in the mockup: a stable pseudo-waveform per clip (the real
 /// samples are not decoded for the UI), filled with the slider gradient as it plays.
 /// `progress` is (fraction, backwards): a reversed recording fills from the right.
-/// «Размер голоса»: lower formants sound like a bigger speaker.
-fn voice_size(v: f32) -> String {
-    match v.round() as i32 {
-        0 => "как есть".into(),
-        n if n < 0 => format!("крупнее {}", -n),
-        n => format!("мельче {n}"),
-    }
-}
 fn panel_row<'a>(name: Element<'a, Msg>, control: Element<'a, Msg>) -> widget::Row<'a, Msg> {
     row![container(name).width(112), control].spacing(12).align_y(iced::Center).height(34)
 }
@@ -1074,8 +1066,9 @@ impl App {
                     ].spacing(12),
                 ],
                 row![
-                    label(if gate_on { format!("Гейт: {:.0} dB", self.controls.noise_gate_db) } else { "Гейт выключен".into() }, 12, if gate_on { ORANGE } else { DIM }),
-                    caption("Порог на «После» (до гейта) · слева / ПКМ: выкл. · метка: удержание · гейт в Discord отключите"),
+                    label(if gate_on { format!("Гейт {:.0} dB, пауза {} мс", self.controls.noise_gate_db, self.controls.gate_hold_ms) } else { "Гейт выключен".into() }, 12, if gate_on { ORANGE } else { DIM }),
+                    caption(if gate_on { "Тише черты звук не проходит. Правый клик выключает. Отключите гейт в Discord." }
+                        else { "Потяните черту на «После» вправо: звук тише неё не пройдёт в микрофон." }),
                 ].spacing(12).align_y(iced::Center),
             ]
             .spacing(8),
@@ -1789,16 +1782,23 @@ impl App {
                     "Размер голоса",
                     glyph::VOICE,
                     action(medium("тон", 11, DIM), Msg::EffectDetails(1), self.focus == DETAIL_BASE + 1, false).into(),
-                    frame(
-                        tacho(-12.0..=12.0, self.controls.effects.formant as f32, |v| Msg::EffectOption(12, v), clock)
-                            .default(-5.0)
-                            .origin(0.0)
-                            .segments(16)
-                            .compact()
-                            .phase(150.0)
-                            .format(voice_size),
-                        self.ring(self.focus == OPTION_BASE + 12),
-                    ),
+                    column![
+                        // The words name the ends of the scale: beside the number they ran into it.
+                        row![label("крупнее", 11, DIM).width(Length::Fill), label("мельче", 11, DIM)]
+                            .padding(iced::Padding { left: 9.0, right: 67.0, ..Default::default() }),
+                        frame(
+                            tacho(-12.0..=12.0, self.controls.effects.formant as f32, |v| Msg::EffectOption(12, v), clock)
+                                .default(-5.0)
+                                .origin(0.0)
+                                .segments(16)
+                                .compact()
+                                .phase(150.0)
+                                .format(|v| format!("{:+}", v.round() as i32)),
+                            self.ring(self.focus == OPTION_BASE + 12),
+                        ),
+                    ]
+                    .spacing(2)
+                    .into(),
                     PITCH_BIND,
                     self.effect_activity & ((1 << 1) | (1 << 6)) != 0,
                 ),
@@ -1850,7 +1850,8 @@ impl App {
                     column![label("Интервал повторов", 11, DIM),
                         frame(tacho(60.0..=2000.0, self.controls.effects.echo_delay_ms as f32,
                             |v| Msg::EffectOption(0, v), clock).default(500.0).compact()
-                            .format(|v| format!("{v:.0} мс")), self.ring(self.focus == OPTION_BASE))]
+                            // Seconds from 1000 on: «2000 мс» ran into the slider.
+                            .format(|v| if v < 1000.0 { format!("{v:.0} мс") } else { format!("{:.2} с", v / 1000.0).replace('.', ",") }), self.ring(self.focus == OPTION_BASE))]
                         .spacing(2).into(),
                     NEW_MIC_BIND_BASE, self.effect_activity & ((1 << 10) | (1 << 14)) != 0,
                 ),
@@ -1864,7 +1865,7 @@ impl App {
                 ),
                 _ => (
                     "AutoTune", glyph::NOTE,
-                    action(medium("тональность · гамма", 11, DIM), Msg::EffectDetails(8), self.focus == DETAIL_BASE + 8, false).into(),
+                    action(medium("тональность", 11, DIM), Msg::EffectDetails(8), self.focus == DETAIL_BASE + 8, false).into(),
                     // Mirrored like «Замедление»: the instant robot tune is the strongest, on the right.
                     frame(tacho(-150.0..=0.0, -(self.controls.effects.tune_speed_ms as f32),
                         |v| Msg::EffectOption(10, -v), clock).default(0.0).compact()
@@ -2857,7 +2858,7 @@ impl App {
         // Widths follow the row: grip and play icon, name with the length at its right edge
         // (inside the play button's 6 px padding), volume, key, edit button, and ×.
         let header = row![
-            Space::new().width(46),
+            Space::new().width(56),
             row![overline("Звук").width(Length::Fill), overline("Длина")]
                 .padding(iced::Padding { right: 6.0, ..Default::default() })
                 .width(Length::Fill),
@@ -2931,6 +2932,8 @@ impl App {
                     numbers(status, 12, if failed { RED } else if lit { ORANGE } else { FAINT }),
                 ]
                 .spacing(10)
+                // A button lays its content out from the top: without the height the name sat above the row's middle.
+                .height(ROW_HEIGHT)
                 .align_y(iced::Center),
                 play_focused,
             ))
@@ -4599,6 +4602,12 @@ mod tests {
         scale.set(2.0);
         render(&app, "effects-min-echo-details-200pct");
         scale.set(1.0);
+        // The widest values beside the shortest sliders.
+        app.effect_details = None;
+        let effects = app.controls.effects;
+        (app.controls.effects.formant, app.controls.effects.echo_delay_ms, app.controls.effects.tune_speed_ms) = (12, 2000, 150);
+        render(&app, "effects-widest-min");
+        app.controls.effects = effects;
         window.set((1040.0, 740.0));
         app.effect_details = None;
         app.controls.overload = true;
