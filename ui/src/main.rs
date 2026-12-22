@@ -455,7 +455,7 @@ fn restart_requested(events: u32) -> bool {
     events & (EXIT_EVENT | RESTART_EVENT) == RESTART_EVENT
 }
 
-/// Device loss keeps waiting at the last delay; other failures retain the attempt limit.
+/// Retries never stop: the last delay repeats until the microphone works again.
 const RECOVERY_DELAYS: [u64; 5] = [2, 5, 15, 30, 60];
 fn transient_device_failure(error: &str) -> bool {
     [
@@ -480,8 +480,8 @@ fn transient_device_failure(error: &str) -> bool {
 }
 /// Restarts processing after any failure: TAG host gone, microphone lost across sleep, a start
 /// that hit a device not ready yet after login. There is no Start button, so without this a
-/// failure lasted until the user pressed Refresh. A settings error just spends the attempts;
-/// a minute of healthy running since the last failure forgives them.
+/// failure lasted until the user pressed Refresh. A minute of healthy running since the last
+/// failure brings the short delays back.
 #[derive(Default)]
 struct Recovery {
     attempts: usize,
@@ -505,10 +505,7 @@ impl Recovery {
             5 if self.due.is_none() => {
                 // A flapping session must not count its old healthy stretch as forgiveness.
                 self.since = None;
-                let seconds = RECOVERY_DELAYS.get(self.attempts).copied().or_else(|| {
-                    self.wait_for_device.then_some(60)
-                })?;
-                let delay = Duration::from_secs(seconds);
+                let delay = Duration::from_secs(RECOVERY_DELAYS[self.attempts.min(RECOVERY_DELAYS.len() - 1)]);
                 self.attempts = self.attempts.saturating_add(1);
                 self.due = Some(now + delay);
                 Some(delay)
@@ -523,9 +520,52 @@ impl Recovery {
         }
         due
     }
-    fn exhausted(&self) -> bool {
-        !self.wait_for_device && self.due.is_none() && self.attempts >= RECOVERY_DELAYS.len()
+}
+/// Tray balloons for a microphone that stays down while nobody looks at the window: without one,
+/// people learn from their friends that nobody hears them.
+#[derive(Default)]
+struct Outage {
+    since: Option<Instant>,
+    told: Option<Instant>,
+    open: bool,
+}
+impl Outage {
+    /// Feed every engine state; `Some(true)` announces the loss, `Some(false)` the return.
+    fn observe(&mut self, state: i32, visible: bool, now: Instant) -> Option<bool> {
+        match state {
+            5 => {
+                let since = *self.since.get_or_insert(now);
+                if self.open || visible || now.duration_since(since) < Duration::from_secs(20)
+                    || self.told.is_some_and(|at| now.duration_since(at) < Duration::from_secs(600))
+                {
+                    return None;
+                }
+                (self.open, self.told) = (true, Some(now));
+                Some(true)
+            }
+            2 | 3 => {
+                self.since = None;
+                std::mem::take(&mut self.open).then_some(false)
+            }
+            _ => None,
+        }
     }
+}
+const UPDATE_WAITING: &str = "Скачано. Установится после игры или разговора";
+/// An automatic update restarts the virtual microphone, and Discord or a game then loses it.
+/// `launched` and `voice` are the times since this start and since a program last recorded.
+fn hold_update(full_screen: bool, launched: Duration, voice: Option<Duration>) -> bool {
+    // shortcut: a program that records around the clock (OBS) would block updates forever, so
+    // the first 90 s after launch ignore it; ask the user instead if that ever cuts a call.
+    full_screen || (launched >= Duration::from_secs(90) && voice.is_some_and(|ago| ago < Duration::from_secs(300)))
+}
+/// A game, film or presentation covers the screen.
+fn full_screen_app() -> bool {
+    #[link(name = "shell32")]
+    unsafe extern "system" { fn SHQueryUserNotificationState(state: *mut i32) -> i32; }
+    let mut state = 0;
+    // 2 full-screen window, 3 exclusive Direct3D, 4 presentation mode.
+    !cfg!(test) && unsafe { SHQueryUserNotificationState(&mut state) } == 0 && (2..=4).contains(&state)
 }
 
 const APP_RUN_NAME: &str = "MicNoize";
@@ -821,6 +861,8 @@ struct App {
     sound_dialog: bool,
     /// Signature of the folder as last scanned, and when the watch last looked at it.
     sound_listing: Option<u64>,
+    /// The saved folder was not readable since launch: `sounds` is empty and must not be saved.
+    sounds_unread: bool,
     sound_checked: Instant,
     /// Clip whose rename / delete editor is open, the name being typed, and an armed delete.
     sound_edit: Option<usize>,
@@ -1013,6 +1055,12 @@ struct App {
     bind_conflict: Option<u32>,
     auto_started: bool,
     recovery: Recovery,
+    outage: Outage,
+    launched: Instant,
+    /// When a program last recorded the virtual microphone.
+    voice_used: Option<Instant>,
+    /// `full_screen_app`, asked at most once a second.
+    full_screen: Option<(Instant, bool)>,
     focus: usize,
     /// Like CSS `:focus-visible`: slider focus rings show after keyboard use, not after a drag.
     focus_visible: bool,
@@ -1294,6 +1342,7 @@ impl App {
             },
             None => (vec![], String::new()),
         };
+        let sounds_unread = !sound_note.is_empty();
         let sound_tone = if sound_note.is_empty() { Tone::Info } else { Tone::Error };
         let sound_listing = sound_folder.as_deref().and_then(soundpad::listing);
         engine.sound_volume(sound_volume * SOUND_VOLUME_AT_100);
@@ -1412,6 +1461,7 @@ impl App {
                 sound_tone,
                 sound_dialog: false,
                 sound_listing,
+                sounds_unread,
                 sound_checked: Instant::now(),
                 sound_edit: None,
                 sound_edit_name: String::new(),
@@ -1562,6 +1612,10 @@ impl App {
                 bind_conflict: None,
                 auto_started: false,
                 recovery: Recovery::default(),
+                outage: Outage::default(),
+                launched: Instant::now(),
+                voice_used: None,
+                full_screen: None,
                 focus: focus::NONE,
                 focus_visible: false,
                 dirty: None,
@@ -1759,8 +1813,10 @@ impl App {
             "sections",
             soundpad::serialize_sections(&self.sections),
         );
-        self.settings
-            .set("soundpad", "sounds", soundpad::serialize(&self.sounds));
+        if !self.sounds_unread {
+            self.settings
+                .set("soundpad", "sounds", soundpad::serialize(&self.sounds));
+        }
         self.controls.rvc_options.save(&mut self.settings);
         self.engine
             .save(self.settings.path.clone(), self.settings.text());
@@ -2192,7 +2248,10 @@ impl App {
             return Task::none();
         };
         self.sound_listing = soundpad::listing(&folder);
-        let saved: Vec<soundpad::Entry> = self
+        let saved: Vec<soundpad::Entry> = if self.sounds_unread {
+            soundpad::entries(&self.settings)
+        } else {
+            self
             .sounds
             .iter()
             .map(|s| soundpad::Entry {
@@ -2201,9 +2260,11 @@ impl App {
                 volume: s.volume,
                 played: s.played,
             })
-            .collect();
+            .collect()
+        };
         match soundpad::scan(&folder, &saved) {
             Ok(sounds) => {
+                self.sounds_unread = false;
                 // The empty list explains itself; an old note about the previous list is stale.
                 self.sounds = sounds;
                 self.say_sound(Tone::Info, "");
@@ -2438,14 +2499,31 @@ impl App {
     fn restoring(&self) -> bool {
         self.shown_at.is_some_and(|at| at.elapsed() < Duration::from_millis(1500))
     }
+    /// The strength sliders end here: DeepFilterNet on the processor is at its full from 100 %.
+    fn strength_limit(&self) -> f32 {
+        if self.denoiser.0 == 3 { 1.0 } else { 2.0 }
+    }
+    fn update_held(&mut self) -> bool {
+        let now = Instant::now();
+        if self.full_screen.is_none_or(|(at, _)| now.duration_since(at) >= Duration::from_secs(1)) {
+            self.full_screen = Some((now, full_screen_app()));
+        }
+        let held = hold_update(self.full_screen.is_some_and(|(_, on)| on), now.duration_since(self.launched),
+            self.voice_used.map(|at| now.duration_since(at)));
+        if held && self.update_status != UPDATE_WAITING {
+            self.update_status = UPDATE_WAITING.into();
+        }
+        held
+    }
     /// Every message, then the update badge follows `update_ready` in the tray and the taskbar.
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         let task = self.update_state(msg);
         let background_ready = !self.quitting && !self.driver_installing && !self.core_installing
             && !self.rvc_runtime_installing && !self.rvc_importing && !self.ui_active();
-        let task = if background_ready && self.background_update && self.apply_after_quit {
+        let task = if background_ready && self.background_update && self.apply_after_quit && !self.update_held() {
             Task::batch([task, self.update_state(Msg::Quit)])
         } else if background_ready && self.auto_update_pending && self.update_ready && !self.update_checking
+            && !self.update_held()
         {
             // Consume once: a failed check/preparation waits for an explicit retry.
             self.auto_update_pending = false;
@@ -2660,6 +2738,9 @@ impl App {
                                 return self.hand_over(None);
                             }
                             if !cfg!(test) { logs::note(&self.runtime_root,"Выход: движок остановлен, завершение UI"); }
+                            if !cfg!(test) && !self.benchmark && !RESTART.load(Ordering::Relaxed) {
+                                self.engine.restore_default_microphone();
+                            }
                             return exit_ui();
                         }
                         Reply::Saved(result) => {
@@ -2749,6 +2830,10 @@ impl App {
                 let noise_peak = if self.ui_active() { self.engine.noise_peak() } else { 0.0 };
                 self.feed_tune(snapshot.input_peak, noise_peak, snapshot.state);
                 self.snapshot = snapshot;
+                // Only the virtual microphone knows whether a program records it.
+                if snapshot.state == 3 && self.output.as_ref().is_some_and(|o| o.id == "TAG") {
+                    self.voice_used = Some(Instant::now());
+                }
                 self.effect_activity = self.engine.effect_activity();
                 (self.phrase_state, self.phrase_seconds) = self.engine.phrase();
                 (
@@ -2794,6 +2879,9 @@ impl App {
                     let now = Instant::now();
                     self.recovery.wait_for_device = transient_device_failure(&error);
                     self.recovery.observe(snapshot.state, now);
+                    if let Some(lost) = self.outage.observe(snapshot.state, self.ui_active(), now) {
+                        self.engine.microphone_notice(lost);
+                    }
                     if snapshot.state == 5
                         && self.recovery.take_due(now)
                         && let Some(config) = self.config()
@@ -2815,9 +2903,6 @@ impl App {
                             "{error} Перезапуск через {} с.",
                             at.saturating_duration_since(Instant::now()).as_secs() + 1
                         ),
-                        None if self.recovery.exhausted() => {
-                            format!("{error} Автоперезапуск не помог: нажмите «Обновить устройства» в настройках.")
-                        }
                         None => error,
                     };
                 }
@@ -2852,10 +2937,12 @@ impl App {
                 } else {
                     next
                 };
-                // Folder watch: only while the soundpad is on screen, every two seconds.
+                // Folder watch: only while the soundpad is on screen, every two seconds. A folder
+                // not readable yet (a slow drive at sign-in) is awaited anywhere: its hotkeys need it.
                 let next = match &self.sound_folder {
-                    Some(folder) if self.soundpad_page && self.ui_active()
-                        && self.sound_checked.elapsed() >= Duration::from_secs(2) => {
+                    Some(folder) if (self.soundpad_page && self.ui_active()
+                        && self.sound_checked.elapsed() >= Duration::from_secs(2))
+                        || (self.sounds_unread && self.sound_checked.elapsed() >= Duration::from_secs(30)) => {
                         self.sound_checked = Instant::now();
                         let folder = folder.clone();
                         Task::batch([next, perform(async move { soundpad::listing(&folder) }, Msg::SoundFolderChecked)])
@@ -3066,7 +3153,7 @@ impl App {
                     Ok(()) if !self.quitting && (self.background_update || (!self.driver_installing && !self.core_installing)) => {
                         self.apply_after_quit=true;
                         if self.background_update && (self.ui_active() || self.driver_installing || self.core_installing
-                            || self.rvc_runtime_installing || self.rvc_importing) {
+                            || self.rvc_runtime_installing || self.rvc_importing || self.update_held()) {
                             return Task::none();
                         }
                         if let Some(restart)=&mut self.restart {restart.advance(2,Instant::now());}
@@ -3392,12 +3479,12 @@ impl App {
                 if self.tune.as_ref().is_some_and(tune::Tune::running) {
                     self.tune = None;
                 }
-                self.controls.intensity = (v / 100.0).clamp(0.0, 2.0);
+                self.controls.intensity = (v / 100.0).clamp(0.0, self.strength_limit());
                 self.focus = focus::effects::INTENSITY;
                 self.changed();
             }
             Msg::AlternateIntensity(v) => {
-                self.controls.alternate_intensity = (v / 100.0).clamp(0.0, 2.0);
+                self.controls.alternate_intensity = (v / 100.0).clamp(0.0, self.strength_limit());
                 self.focus = focus::effects::ALT_INTENSITY;
                 self.changed();
             }
@@ -5285,10 +5372,10 @@ live:{}", self.engine.session_report());
                     discord_volume_percent(self.controls.discord_volume) + delta as f32,
                 ),
                 INTENSITY if delta != 0 => Msg::Intensity(
-                    (self.controls.intensity * 100.0 + delta as f32).clamp(0.0, 200.0),
+                    (self.controls.intensity.min(self.strength_limit()) * 100.0 + delta as f32).clamp(0.0, 200.0),
                 ),
                 ALT_INTENSITY if delta != 0 => Msg::AlternateIntensity(
-                    (self.controls.alternate_intensity * 100.0 + delta as f32).clamp(0.0, 200.0),
+                    (self.controls.alternate_intensity.min(self.strength_limit()) * 100.0 + delta as f32).clamp(0.0, 200.0),
                 ),
                 NOISE_GATE if delta != 0 || activate => Msg::NoiseGate(
                     if activate { -72.0 } else { self.controls.noise_gate_db + delta as f32 },
@@ -6932,12 +7019,12 @@ sounds=119:80:boom.wav	121:30:airhorn.mp3.wav",
         assert!(!restart_requested(EXIT_EVENT | RESTART_EVENT));
     }
     #[test]
-    fn failed_session_restarts_with_backoff_and_gives_up() {
+    fn failed_session_restarts_with_backoff_and_never_gives_up() {
         let t0 = Instant::now();
         let at = |s: u64| t0 + Duration::from_secs(s);
         let mut r = Recovery::default();
         assert_eq!(r.observe(1, at(0)), None);
-        assert!(!r.take_due(at(100)) && !r.exhausted());
+        assert!(!r.take_due(at(100)));
         // A failure (mid-run or at start) is restarted after 2 s, once.
         assert_eq!(r.observe(3, at(10)), None);
         assert_eq!(r.observe(5, at(20)), Some(Duration::from_secs(2)));
@@ -6945,14 +7032,16 @@ sounds=119:80:boom.wav	121:30:airhorn.mp3.wav",
         assert!(!r.take_due(at(21)));
         assert!(r.take_due(at(22)));
         assert!(!r.take_due(at(23)), "one restart per failure");
-        // Failed restarts back off, then stop.
+        // Failed restarts back off, then keep trying every minute.
         for (i, delay) in RECOVERY_DELAYS.iter().enumerate().skip(1) {
             let now = at(100 * i as u64);
             assert_eq!(r.observe(5, now), Some(Duration::from_secs(*delay)));
             assert!(r.take_due(now + Duration::from_secs(*delay)));
         }
-        assert_eq!(r.observe(5, at(1000)), None);
-        assert!(r.exhausted());
+        for i in 10..30 {
+            assert_eq!(r.observe(5, at(100 * i)), Some(Duration::from_secs(60)));
+            assert!(r.take_due(at(100 * i + 60)));
+        }
         // A healthy minute forgives the attempts; a manual restart clears a pending one.
         let mut r = Recovery { attempts: 3, ..Recovery::default() };
         assert_eq!(r.observe(5, at(0)), Some(Duration::from_secs(30)));
@@ -6969,24 +7058,100 @@ sounds=119:80:boom.wav	121:30:airhorn.mp3.wav",
         assert_eq!(r.observe(5, at(3604)), Some(Duration::from_secs(5)));
     }
     #[test]
-    fn device_wait_outlives_initial_retries_but_access_and_settings_errors_do_not() {
+    fn device_loss_is_told_from_access_and_settings_errors() {
         assert!(transient_device_failure("Capture buffer: HRESULT 0x88890004"));
         assert!(transient_device_failure("Waiting for the TAG microphone endpoint in Windows"));
         assert!(!transient_device_failure("TAG open driver: HRESULT 0x80070005"));
         assert!(!transient_device_failure("Invalid audio settings"));
         assert!(!transient_device_failure("TAG host protocol mismatch"));
-        let start = Instant::now();
-        let mut recovery = Recovery { wait_for_device: true, ..Recovery::default() };
-        for attempt in 0..20 {
-            let now = start + Duration::from_secs(attempt * 100);
-            let expected = RECOVERY_DELAYS.get(attempt as usize).copied().unwrap_or(60);
-            assert_eq!(recovery.observe(5, now), Some(Duration::from_secs(expected)));
-            assert!(recovery.take_due(now + Duration::from_secs(expected)));
-            assert!(!recovery.exhausted());
+    }
+    #[test]
+    fn tray_tells_once_about_a_lasting_microphone_outage() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut o = Outage::default();
+        assert_eq!(o.observe(5, false, at(0)), None);
+        assert_eq!(o.observe(1, false, at(10)), None, "a retry in between is the same outage");
+        assert_eq!(o.observe(5, true, at(25)), None, "an open window already shows it");
+        assert_eq!(o.observe(5, false, at(26)), Some(true));
+        assert_eq!(o.observe(5, false, at(900)), None, "once per outage");
+        assert_eq!(o.observe(2, false, at(901)), Some(false));
+        assert_eq!(o.observe(2, false, at(902)), None);
+        // A short drop is silent both ways, and a flapping device does not spam.
+        assert_eq!(o.observe(5, false, at(1000)), None);
+        assert_eq!(o.observe(3, false, at(1010)), None);
+        assert_eq!(o.observe(5, false, at(1100)), None);
+        assert_eq!(o.observe(5, false, at(1120)), Some(true));
+        assert_eq!(o.observe(2, false, at(1121)), Some(false));
+        assert_eq!(o.observe(5, false, at(1130)), None);
+        assert_eq!(o.observe(5, false, at(1160)), None);
+    }
+    #[test]
+    fn automatic_update_waits_for_the_game_and_the_call_to_end() {
+        let s = Duration::from_secs;
+        assert!(hold_update(true, s(1), None), "never over a full-screen app");
+        assert!(hold_update(false, s(3600), Some(s(0))));
+        assert!(hold_update(false, s(3600), Some(s(299))), "a pause between two matches");
+        assert!(!hold_update(false, s(3600), Some(s(300))));
+        assert!(!hold_update(false, s(3600), None));
+        assert!(!hold_update(false, s(60), Some(s(0))), "a program that always records gets updates at launch");
+
+        let (mut app, _) = App::from_settings(Settings::for_test("[ui]\nauto_update=1")).unwrap().unwrap();
+        let talking = |app: &mut App| {
+            app.launched = Instant::now() - s(3600);
+            app.voice_used = Some(Instant::now());
+        };
+        talking(&mut app);
+        drop(app.update(Msg::UpdateChecked(updater::Status::Ready("9.9.9".into()))));
+        assert!(app.auto_update_pending && !app.apply_pending && !app.quitting);
+        app.voice_used = Some(Instant::now() - s(301));
+        drop(app.update(Msg::Noop));
+        assert!(app.apply_pending && !app.auto_update_pending);
+        // A call that starts while the update is prepared holds it too.
+        drop(app.update(Msg::UpdateChecked(updater::Status::Ready("9.9.9".into()))));
+        talking(&mut app);
+        drop(app.update(Msg::UpdatePrepared(Ok(()))));
+        assert!(app.apply_after_quit && !app.quitting);
+        app.voice_used = None;
+        drop(app.update(Msg::Noop));
+        assert!(app.quitting);
+    }
+    #[test]
+    fn a_folder_missing_at_launch_keeps_sound_keys_and_volumes() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join(".tmp/soundpad-late-folder");
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("sounds");
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = "121:30:5:horn.wav";
+        let (mut app, _) = App::from_settings(Settings::for_test(&format!(
+            "[soundpad]\nfolder={}\nsounds={line}\n", folder.display()))).unwrap().unwrap();
+        app.settings.path = dir.join("settings.ini");
+        app.benchmark = false;
+        assert!(app.sounds.is_empty() && app.sound_tone == Tone::Error);
+        app.save();
+        assert_eq!(app.settings.get("soundpad", "sounds"), Some(line), "an unread folder must not erase the keys");
+        std::fs::create_dir_all(&folder).unwrap();
+        soundpad::test_wav(&folder.join("horn.wav"), 48_000, 1, 480);
+        let _ = app.update(Msg::SoundFolderChecked(soundpad::listing(&folder)));
+        assert!(app.sounds.len() == 1 && app.sounds[0].key == 121 && app.sounds[0].volume == 30);
+        app.sounds[0].volume = 40;
+        app.save();
+        assert_eq!(app.settings.get("soundpad", "sounds"), Some("121:40:5:horn.wav"));
+        for _ in 0..200 {
+            if matches!(app.engine.reply(), Some(Reply::Saved(_))) { break; }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        recovery.wait_for_device = false;
-        assert_eq!(recovery.observe(5, start + Duration::from_secs(3000)), None);
-        assert!(recovery.exhausted());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn processor_denoiser_strength_ends_at_full_suppression() {
+        let (mut app, _) = App::from_settings(Settings::for_test("")).unwrap().unwrap();
+        app.controls.intensity = 1.5;
+        let _ = app.update(Msg::Intensity(150.0));
+        assert_eq!(app.controls.intensity, 1.5, "NVIDIA keeps the upper half");
+        app.denoiser.0 = 3;
+        let _ = app.update(Msg::Intensity(150.0));
+        assert_eq!(app.controls.intensity, 1.0);
     }
 
     #[test]

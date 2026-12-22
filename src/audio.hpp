@@ -272,6 +272,8 @@ struct Stats {
     std::atomic<unsigned> tagBufferFrames{0}, tagDriverGaps{0};
     std::atomic<uint64_t> tagFrames{0};
     std::atomic<unsigned> tagLateTicks{0}, tagReconnects{0};
+    // Times another program kept taking the Windows default microphone back and we let it.
+    std::atomic<unsigned> defaultYields{0};
     // Host-written capture frames Windows has not read yet (TagBufferV1), min/max over the session,
     // the current report second and the current DSP block; UINT_MAX/0 mean "not seen". Only the TAG
     // thread lowers/raises them; the DSP thread takes the second/block pairs back.
@@ -612,6 +614,24 @@ private:
     uint64_t marked_=0;
     mutable std::atomic<unsigned> missed_{0};
 };
+
+// Every change of the Windows default microphone makes apps set to "Default" reopen it. Taking it
+// back is right after a headset replug, but two programs forcing their own device would cut the
+// voice twice a second. Five takes within 10 s mean such a fight: leave it alone for 10 minutes,
+// then try once per pause.
+struct DefaultClaim {
+    unsigned takes=0,limit=5;
+    ULONGLONG since=0,pausedUntil=0;
+    // Call when another device is the default; true: take it back now.
+    bool take(ULONGLONG now) {
+        if(now<pausedUntil) return false;
+        if(!takes || now-since>10000) {since=now;takes=0;}
+        if(++takes<=limit) return true;
+        takes=0;limit=1;pausedUntil=now+600000;return false;
+    }
+};
+// On a real exit: the Windows default microphone from before Mic Noize took it, if still there.
+void restoreDefaultMicrophone() noexcept;
 
 class Engine {
     friend void checkTagStack();

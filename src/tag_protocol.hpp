@@ -16,6 +16,11 @@ struct TagRecoveryBudget {
     bool take(const GUID& expected){if(!current(expected) || used>=3)return false;++used;return true;}
     void refresh(){used=0;missingAt=0;}
 };
+// Pause before a crashed host restarts. The device is gone from every app meanwhile, so the first
+// retry is quick; a process that would not die may still hold the driver and keeps the full minute.
+constexpr unsigned tagCrashDelay(unsigned earlier,bool exited) {
+    return !exited || earlier>=2?60000u:earlier?15000u:2000u;
+}
 inline bool tagTransientStartup(std::string_view error) {
     return error.find("0x80070490")!=error.npos || error.find("0x8007048F")!=error.npos ||
         error.find("0x80070015")!=error.npos;

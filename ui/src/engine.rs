@@ -104,6 +104,8 @@ unsafe extern "C" {
     fn mnr_events(p: usize) -> u32;
     fn mnr_shell_start(p: usize, error: *mut c_char, cap: u32) -> i32;
     fn mnr_tray_hint(p: usize);
+    fn mnr_tray_microphone(p: usize, lost: i32);
+    fn mnr_restore_default_microphone(p: usize);
     fn mnr_tray_icon(p: usize, rgba: *const u8, width: u32, height: u32);
     fn mnr_replace_file(from: *const u8, fl: u32, to: *const u8, tl: u32) -> i32;
     fn mnr_usage(cpu: *mut u64, memory: *mut u64);
@@ -813,6 +815,14 @@ impl Engine {
     }
     pub fn hint(&self) {
         unsafe { mnr_tray_hint(self.p) }
+    }
+    /// Tray balloon: the microphone stopped working, or works again.
+    pub fn microphone_notice(&self, lost: bool) {
+        unsafe { mnr_tray_microphone(self.p, lost as i32) }
+    }
+    /// Real exit only: programs on the Windows default microphone get the previous one back.
+    pub fn restore_default_microphone(&self) {
+        unsafe { mnr_restore_default_microphone(self.p) }
     }
     /// The tray picture as RGBA rows; `None` restores the application icon.
     pub fn tray_icon(&self, icon: Option<(&[u8], u32, u32)>) {

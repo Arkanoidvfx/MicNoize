@@ -1035,13 +1035,16 @@ impl App {
         )
         .padding([12, 16]);
 
-        let strength = self.controls.intensity * 100.0;
+        // The processor denoiser is at full suppression from 100 %: no dead upper half there.
+        let top = self.strength_limit() * 100.0;
+        let segments = if top > 100.0 { 20 } else { 10 };
+        let strength = (self.controls.intensity * 100.0).min(top);
         let risky = strength > 100.0;
         let noise_card = container(
             column![
                 row![bold("Шумоподавление", 14, INK), Space::new().width(Length::Fill)].height(26).align_y(iced::Center),
                 frame(
-                    tacho(0.0..=200.0, strength, Msg::Intensity, clock).default(40.0).red_above(100.0).segments(20),
+                    tacho(0.0..=top, strength, Msg::Intensity, clock).default(40.0).red_above(100.0).segments(segments),
                     self.ring(self.focus == INTENSITY),
                 ),
             ]
@@ -1072,10 +1075,10 @@ impl App {
                 .height(26)
                 .align_y(iced::Center),
                 frame(
-                    tacho(0.0..=200.0, self.controls.alternate_intensity * 100.0, Msg::AlternateIntensity, clock)
+                    tacho(0.0..=top, (self.controls.alternate_intensity * 100.0).min(top), Msg::AlternateIntensity, clock)
                         .default(10.0)
                         .red_above(100.0)
-                        .segments(20)
+                        .segments(segments)
                         .phase(20.0 * 64.0 + 128.0),
                     self.ring(self.focus == ALT_INTENSITY),
                 ),
@@ -4097,6 +4100,14 @@ mod tests {
             }
             app.tune = Some(done);
             render(&app, "tune-done");
+            // No NVIDIA: the strength sliders end at 100 %, a saved 150 % included.
+            (app.tune, app.denoiser) = (None, (3, "нет подходящей видеокарты".into()));
+            let saved = std::mem::replace(&mut app.controls.intensity, 1.5);
+            render(&app, "main-processor");
+            window.set((960.0, 680.0));
+            render(&app, "main-processor-min");
+            window.set((1040.0, 740.0));
+            app.controls.intensity = saved;
             (app.tune, app.snapshot.state, app.denoiser.0) = (None, 0, 0);
             app.headphone_page = true;
         }
@@ -4264,6 +4275,7 @@ mod tests {
         app.details = true;
         render(&app, "settings");
         app.auto_update = true;
+        app.update_status = crate::UPDATE_WAITING.into();
         app.focus = focus::settings::AUTO_UPDATE;
         app.focus_visible = true;
         scale.set(2.0);

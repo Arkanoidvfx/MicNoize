@@ -25,6 +25,7 @@ struct Mnr {
     std::atomic<unsigned> captureGeneration{0};
     std::atomic<bool> capturing{false};
     bool locked=false,suspended=false;
+    std::atomic<bool> sessionEnding{false};
     NOTIFYICONDATAW tray{};
     UINT taskbar=0;
     // The UI's tray picture (the update badge): handed over here, applied on the shell thread.
@@ -367,6 +368,9 @@ extern "C" int32_t mnr_pick_paths(int32_t mode,char* result,uint32_t capacity) {
     copy(all,result,capacity);return all.empty()?0:1;
 }
 extern "C" void mnr_tray_hint(Mnr* p) {if(auto w=p->window.load()) PostMessageW(w,WM_APP+3,0,0);}
+extern "C" void mnr_tray_microphone(Mnr* p,int32_t lost) {if(!p)return;if(auto w=p->window.load()) PostMessageW(w,WM_APP+6,lost!=0,0);}
+// At sign-out Mic Noize stays the default: an app that starts before it must not grab the raw microphone.
+extern "C" void mnr_restore_default_microphone(Mnr* p) {if(p && !p->sessionEnding) mic::restoreDefaultMicrophone();}
 extern "C" int32_t mnr_replace_file(const char* from,uint32_t fl,const char* to,uint32_t tl) {
     try {return MoveFileExW(string(from,fl).c_str(),string(to,tl).c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=FALSE;} catch(...) {return 0;}
 }
@@ -427,6 +431,11 @@ static LRESULT CALLBACK shellProc(HWND w,UINT message,WPARAM wp,LPARAM lp) {
         wcscpy_s(p->tray.szInfoTitle,L"Mic Noize работает в трее");
         wcscpy_s(p->tray.szInfo,L"Микрофон продолжает работать. Управление доступно в меню значка.");
         p->tray.dwInfoFlags=NIIF_INFO;Shell_NotifyIconW(NIM_MODIFY,&p->tray);return 0;
+    case WM_APP+6:
+        p->tray.uFlags=NIF_INFO;
+        wcscpy_s(p->tray.szInfoTitle,wp?L"Микрофон не работает":L"Микрофон снова работает");
+        wcscpy_s(p->tray.szInfo,wp?L"Проверьте, что он подключён. Mic Noize продолжает подключаться сам.":L"Mic Noize снова передаёт голос.");
+        p->tray.dwInfoFlags=(wp?NIIF_WARNING:NIIF_INFO)|NIIF_RESPECT_QUIET_TIME;Shell_NotifyIconW(NIM_MODIFY,&p->tray);return 0;
     case WM_APP+1:
         if(lp==WM_LBUTTONUP || lp==WM_LBUTTONDBLCLK) p->events.fetch_or(1);
         if(lp==WM_RBUTTONUP) {
@@ -448,7 +457,8 @@ static LRESULT CALLBACK shellProc(HWND w,UINT message,WPARAM wp,LPARAM lp) {
         if(wp==PBT_APMRESUMEAUTOMATIC || wp==PBT_APMRESUMESUSPEND) {p->suspended=false;p->events.fetch_or(32);}
         p->engine.releaseEffects();return TRUE;
     case WM_DEVICECHANGE: p->events.fetch_or(32);return TRUE;
-    case WM_QUERYENDSESSION: p->engine.releaseEffects();p->events.fetch_or(2);return TRUE;
+    case WM_ENDSESSION: p->sessionEnding=wp!=0;return 0;
+    case WM_QUERYENDSESSION: p->sessionEnding=true;p->engine.releaseEffects();p->events.fetch_or(2);return TRUE;
     }
     return DefWindowProcW(w,message,wp,lp);
 }

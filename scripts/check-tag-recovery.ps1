@@ -158,7 +158,7 @@ try {
             if($next -and $next.ProcessId -ne $before.ProcessId -and (Ready)){$restored=$true;break}
         } while($clock.Elapsed.TotalSeconds -lt 85)
         if(!$restored){throw "No recovery after $failure crash"}
-        if($clock.Elapsed.TotalSeconds -lt 55){throw 'Recovery bypassed its minute backoff'}
+        if($failure -eq 'scheduled' -and $clock.Elapsed.TotalSeconds -lt 55){throw 'Recovery bypassed its minute backoff'}
         "PASS: $failure crash recovered in $([math]::Round($clock.Elapsed.TotalSeconds,1)) seconds; exact endpoint retained"
     }
     $worker=Role 'worker';Crash (Role 'scheduled')
@@ -183,7 +183,7 @@ try {
         Command '--task-start';Wait-Ready
         $worker=Role 'worker';$parent=Role 'scheduled'
         if($failure -eq 'both') {Crash $parent;Crash $worker}
-        else {Crash $worker;Start-Sleep -Seconds 3;Crash $parent}
+        else {Crash $worker;Start-Sleep -Seconds 1;Crash $parent}
         $clock=[Diagnostics.Stopwatch]::StartNew();$restored=$false
         do {
             Start-Sleep -Seconds 1

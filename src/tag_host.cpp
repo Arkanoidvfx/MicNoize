@@ -43,7 +43,7 @@ int superviseHost() {
         if(WaitForSingleObject(stop.h,0)==WAIT_OBJECT_0 || !mic::tagRecoveryCurrent(generation))return 0;
         logHost("Supervisor adopted the surviving verified worker");
     } else ResetEvent(stop.h);
-    unsigned startupAttempts=0;
+    unsigned startupAttempts=0,crashes=0;
     for(;;) {
         if(WaitForSingleObject(stop.h,0)==WAIT_OBJECT_0 || !mic::tagRecoveryCurrent(generation))return 0;
         if(!process.h) {
@@ -73,6 +73,7 @@ int superviseHost() {
                 logHost("Supervised host heartbeat stalled; terminating owned child");TerminateProcess(process.h,1);WaitForSingleObject(process.h,5000);break;
             }
         }
+        const bool exited=WaitForSingleObject(process.h,0)==WAIT_OBJECT_0;
         CloseHandle(process.h);process.h=nullptr;
         if(code==0){mic::cancelTagRecovery(generation);return 0;}
         if(code==3) {
@@ -96,8 +97,9 @@ int superviseHost() {
         }
         if(!mic::takeTagRecovery(generation)){mic::tagRecoveryPhase(mic::TagDeviceState::UserAction,generation);logHost("Host recovery exhausted after three retries; open Mic Noize to retry");return 0;}
         mic::tagRecoveryPhase(mic::TagDeviceState::Recovering,generation);
-        logHost("Host crashed; supervised restart in 60 seconds");
-        if(!waitRetry(60000))return 0;
+        const auto pause=mic::tagCrashDelay(crashes++,exited);
+        logHost(("Host crashed (code "+std::to_string(code)+(exited?"":", still exiting")+"); supervised restart in "+std::to_string(pause/1000)+" seconds").c_str());
+        if(!waitRetry(pause))return 0;
     }
 }
 }
@@ -169,8 +171,11 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR arguments,int) {
             while(!token.stop_requested() && WaitForSingleObject(stop.h,1000)==WAIT_TIMEOUT) {
                 const bool failed=headphoneFailed;
                 if(failed!=previousHeadphoneFailure){logHost(failed?"Headphone client failed; microphone host remains active":"Headphone client recovered");previousHeadphoneFailure=failed;}
-                if(mic::tagAwakeMilliseconds()-dispatchPulse.load()>15000 || !endpoint.responsive()) {
-                    logHost("Host dispatcher or endpoint controller hung; exiting for scheduled recovery");ExitProcess(1);
+                const bool dispatcherHung=mic::tagAwakeMilliseconds()-dispatchPulse.load()>15000;
+                if(dispatcherHung || !endpoint.responsive()) {
+                    logHost(dispatcherHung?"Host dispatcher hung; exiting for scheduled recovery":"Host endpoint controller hung; exiting for scheduled recovery");
+                    // Not ExitProcess: its DLL detach can wait forever on what the hung thread holds.
+                    TerminateProcess(GetCurrentProcess(),1);
                 }
                 if(workerGeneration!=GUID_NULL) {
                     Handle supervisor{OpenMutexW(SYNCHRONIZE,FALSE,L"Local\\MicNoize.TagSupervisor.v2")};
@@ -271,7 +276,9 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR arguments,int) {
             }
             if(running && !producing) {
                 const auto frames=clock.take(std::chrono::duration<double>(now-last).count(),0,std::min(tag.capacity()/2,16384u));
-                if(frames) tag.write(silence.data(),frames);
+                // The recording app can close its stream between the check above and this write:
+                // that ends one client, not the device every other app is connected to.
+                if(frames) try {tag.write(silence.data(),frames);} catch(...) {if(tag.running()) throw;}
             }
             last=now;
             if(bufferView)mic::publishTagBuffer(*bufferView,tag.bufferState());

@@ -33,10 +33,11 @@ struct State {
 }
 
 /// Slider strength (0-2, as for NVIDIA) to DeepFilterNet's attenuation limit. 100 % and above is
-/// full suppression. Exactly 0 dB makes the model pass the input through *without* its 30 ms
+/// full suppression; the default 40 % is 24 dB, close to what people hear from NVIDIA at 40 %.
+/// Exactly 0 dB makes the model pass the input through *without* its 30 ms
 /// delay, so the floor stays above it: holding a hotkey to 0 % must not shift the timing.
 fn attenuation_db(strength: f32) -> f32 {
-    if strength >= 1.0 { 100.0 } else { (strength.max(0.0) * 40.0).max(0.5) }
+    if strength >= 1.0 { 100.0 } else { (strength.max(0.0) * 60.0).max(0.5) }
 }
 
 /// libDF's defaults gate every frame on its SNR guess: below -10 dB the frame is zeroed, above
@@ -121,7 +122,7 @@ mod tests {
     fn strength_maps_to_a_delay_stable_attenuation() {
         assert_eq!(attenuation_db(1.0), 100.0);
         assert_eq!(attenuation_db(2.0), 100.0);
-        assert_eq!(attenuation_db(0.5), 20.0);
+        assert_eq!(attenuation_db(0.5), 30.0);
         assert_eq!(attenuation_db(0.0), 0.5);
         assert_eq!(attenuation_db(-1.0), 0.5);
     }

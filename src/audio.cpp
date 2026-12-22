@@ -76,25 +76,58 @@ void setEndpointProperty(IMMDevice* endpoint,REFPROPERTYKEY key,PROPVARIANT& val
 // Discord grabs a physical microphone again when its loose cable reconnects. With Discord's
 // input on "Default" it stays on Mic Noize only while Mic Noize is the Windows default, so a
 // running TAG session keeps it the default for every role. Best effort: never fails audio.
+constexpr wchar_t previousMicrophoneKey[]=L"Software\\MicNoize\\DefaultMicrophone";
 struct DefaultMicrophone {
     ComPtr<IMMDeviceEnumerator> devices;
     ComPtr<IPolicyConfig> policy;
     bool broken=false;
+    DefaultClaim claim;
+    unsigned yields=0;
     void hold(const std::wstring& endpoint) noexcept {
         if(broken || endpoint.empty()) return;
+        bool allowed=false; // One claim covers all three roles.
         if(!devices && FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&devices)))) {broken=true;return;}
         for(const auto role:{eConsole,eMultimedia,eCommunications}) {
             ComPtr<IMMDevice> current;LPWSTR id=nullptr;
-            if(SUCCEEDED(devices->GetDefaultAudioEndpoint(eCapture,role,&current)) && SUCCEEDED(current->GetId(&id))) {
-                const bool same=_wcsicmp(id,endpoint.c_str())==0;CoTaskMemFree(id);
-                if(same) continue;
+            const bool known=SUCCEEDED(devices->GetDefaultAudioEndpoint(eCapture,role,&current)) && SUCCEEDED(current->GetId(&id));
+            struct Free {LPWSTR p;~Free(){CoTaskMemFree(p);}} freeId{id};
+            if(known && _wcsicmp(id,endpoint.c_str())==0) continue;
+            if(!allowed) {
+                const auto paused=claim.pausedUntil;
+                allowed=claim.take(GetTickCount64());
+                if(claim.pausedUntil!=paused) ++yields;
+                if(!allowed) return;
             }
+            // Remembered across restarts for restoreDefaultMicrophone().
+            if(known) RegSetKeyValueW(HKEY_CURRENT_USER,previousMicrophoneKey,std::to_wstring(static_cast<int>(role)).c_str(),REG_SZ,id,static_cast<DWORD>((wcslen(id)+1)*sizeof(wchar_t)));
             // ponytail: a rejected call stops the guard for this session, not retried every tick.
             if((!policy && FAILED(CoCreateInstance(__uuidof(CPolicyConfigClient),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&policy)))) ||
                FAILED(policy->SetDefaultEndpoint(endpoint.c_str(),role))) {broken=true;return;}
         }
     }
 };
+void restoreDefaultMicrophone() noexcept {
+    try {
+        TagEndpointStatus ours;
+        if(!readTagEndpointStatus(ours) || !ours.endpoint[0]) return;
+        const HRESULT com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+        struct Uninitialize {HRESULT hr;~Uninitialize(){if(SUCCEEDED(hr))CoUninitialize();}} uninitialize{com};
+        ComPtr<IMMDeviceEnumerator> devices;ComPtr<IPolicyConfig> policy;
+        if(FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&devices))) ||
+           FAILED(CoCreateInstance(__uuidof(CPolicyConfigClient),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&policy)))) return;
+        for(const auto role:{eConsole,eMultimedia,eCommunications}) {
+            ComPtr<IMMDevice> current,previous;LPWSTR id=nullptr;
+            // The user or another program already chose something else: leave it.
+            if(FAILED(devices->GetDefaultAudioEndpoint(eCapture,role,&current)) || FAILED(current->GetId(&id))) continue;
+            const bool held=_wcsicmp(id,ours.endpoint)==0;CoTaskMemFree(id);
+            if(!held) continue;
+            wchar_t saved[512]{};DWORD size=sizeof(saved),state=0;
+            if(RegGetValueW(HKEY_CURRENT_USER,previousMicrophoneKey,std::to_wstring(static_cast<int>(role)).c_str(),RRF_RT_REG_SZ,nullptr,saved,&size)!=ERROR_SUCCESS || !saved[0]) continue;
+            if(FAILED(devices->GetDevice(saved,&previous)) || FAILED(previous->GetState(&state)) || state!=DEVICE_STATE_ACTIVE) continue;
+            policy->SetDefaultEndpoint(saved,role);
+        }
+    } catch(...) {}
+}
 struct Event {
     HANDLE h = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     Event() { if(!h) throw std::runtime_error("CreateEvent failed"); }
@@ -851,7 +884,7 @@ std::string Engine::sessionLine() const {
            <<" tag_stream_overflows="<<stats.tagStreamOverflows<<" tag_stream_underflows="<<stats.tagStreamUnderflows;
     // buffer: writes follow Windows' reads and drift_ppm is the input resampling; microphone: the old pacing.
     if(config_.tag) log<<" tag_pacing="<<(stats.tagPaced?"buffer":"microphone")<<" tag_write_ppm="<<stats.tagWritePpm
-        <<" tag_write_holds="<<stats.tagWriteHolds<<" tag_room="<<(stats.tagRoomOff?"off":"on");
+        <<" tag_write_holds="<<stats.tagWriteHolds<<" tag_room="<<(stats.tagRoomOff?"off":"on")<<" default_mic_yields="<<stats.defaultYields;
     if(const LONG priority=gpuPriorityStatus;priority==unsetPriority) log<<" gpu_priority=unset";
     else if(priority==0) log<<" gpu_priority=high";
     else log<<" gpu_priority=failed:0x"<<std::hex<<static_cast<unsigned long>(priority)<<std::dec;
@@ -1138,7 +1171,7 @@ void Engine::start(const Config& c,uint64_t expectedOperation) {
                         read();
                         if(identity!=endpoint.endpoint)throw std::runtime_error("TAG endpoint changed; reconnect processing");
                         tagLevelCompensation_=endpoint.compensation;
-                        if(tick%5==0) defaults.hold(identity);
+                        if(tick%5==0) {defaults.hold(identity);stats.defaultYields=defaults.yields;}
                     }
                 } catch(const std::exception& error) {
                     if(initialized) fail(error);
@@ -1204,7 +1237,8 @@ void Engine::dspLoop(Config c) {
         try {
             for(const auto& d:devices(true)) if(d.id==c.input) {
                 auto lower=d.name;std::transform(lower.begin(),lower.end(),lower.begin(),[](wchar_t ch){return static_cast<wchar_t>(towlower(ch));});
-                if(lower.find(L"rtx voice")!=std::wstring::npos || lower.find(L"nvidia broadcast")!=std::wstring::npos) cleanedBy=d.name;
+                if(lower.find(L"rtx voice")!=std::wstring::npos || lower.find(L"nvidia broadcast")!=std::wstring::npos ||
+                   lower.find(L"amd streaming audio device")!=std::wstring::npos) cleanedBy=d.name;
             }
         } catch(...) {}
         if(!cleanedBy.empty()) {{std::lock_guard lock(statusMutex_);denoiserMessage_=cleanedBy;}stats.denoiser=4;}

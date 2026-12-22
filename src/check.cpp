@@ -629,6 +629,16 @@ static void selfTest() {
 }
 static void protocolTest() {
     {
+        mic::DefaultClaim claim;ULONGLONG now=1000;
+        for(unsigned i=0;i<20;++i,now+=30000) require(claim.take(now),"A replugged headset never pauses the default microphone guard");
+        unsigned taken=0;const auto fight=now;
+        for(;now<fight+600000;now+=500) taken+=claim.take(now);
+        require(taken==5,"A program forcing its own default gets it after five takes");
+        for(;now<fight+6*601000;now+=500) taken+=claim.take(now);
+        require(taken>=6 && taken<=11,"After a fight the guard tries once per pause");
+        require(mic::tagCrashDelay(0,true)==2000 && mic::tagCrashDelay(1,true)==15000 && mic::tagCrashDelay(2,true)==60000 && mic::tagCrashDelay(0,false)==60000,"Host restart backoff");
+    }
+    {
         GUID generation{},old{};CoCreateGuid(&generation);CoCreateGuid(&old);
         mic::TagRecoveryBudget budget{generation,1};
         require(!budget.take(old) && budget.used==0,"Old generation cannot consume recovery");

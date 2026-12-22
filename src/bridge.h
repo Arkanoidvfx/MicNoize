@@ -44,7 +44,7 @@ int32_t mnr_discord_state(Mnr*,char* text,uint32_t capacity,int32_t* active);
 // Host-supplied CPU denoiser (see mic::CpuDenoiserApi): create, process(state,in,out,strength), destroy.
 typedef struct {void* (*create)(void);int32_t (*process)(void*,const float*,float*,float);void (*destroy)(void*);} MnrCpuDenoiser;
 void mnr_set_cpu_denoiser(const MnrCpuDenoiser* api);
-// 0 stopped/starting, 1 NVIDIA, 2 no denoiser, 3 CPU DeepFilterNet, 4 input is RTX Voice/Broadcast
+// 0 stopped/starting, 1 NVIDIA, 2 no denoiser, 3 CPU DeepFilterNet, 4 input is RTX Voice/Broadcast/AMD Noise Suppression
 // (no own denoiser); `text` says why NVIDIA is off, or names that input for 4.
 int32_t mnr_denoiser_state(Mnr*,char* text,uint32_t capacity);
 // Live counters of the current (or last) session, same fields as results/sessions.log.
@@ -87,6 +87,10 @@ void mnr_capture_key(Mnr*,int32_t enabled);
 uint32_t mnr_events(Mnr*);
 int32_t mnr_shell_start(Mnr*,char* error,uint32_t capacity);
 void mnr_tray_hint(Mnr*);
+// Microphone outage balloon: 1 lost, 0 working again.
+void mnr_tray_microphone(Mnr*,int32_t lost);
+// Give the Windows default microphone back; no-op while Windows is signing out.
+void mnr_restore_default_microphone(Mnr*);
 // Tray picture: RGBA rows top-down, at most 256x256; null restores the application icon.
 void mnr_tray_icon(Mnr*,const uint8_t* rgba,uint32_t width,uint32_t height);
 int32_t mnr_replace_file(const char* from,uint32_t from_len,const char* to,uint32_t to_len);
