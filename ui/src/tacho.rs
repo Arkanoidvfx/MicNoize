@@ -3130,7 +3130,7 @@ impl<Message> Widget<Message, Theme, Renderer> for TuneCurve {
             x += 8.0;
         }
         for (i, &strength) in self.steps.iter().enumerate() {
-            let x = b.x + slot * (i as f32 + 0.5) - w / 2.0 + (bottom - top) * SKEW / 2.0;
+            let x = b.x + slot * (i as f32 + 0.5) - w / 2.0;
             segment(&mut shapes, x, top, w, bottom - top, OFF_EDGE);
             segment(&mut shapes, x + 1.0, top + 1.0, w - 2.0, bottom - top - 2.0, OFF);
             if let Some(&(_, residual)) = self.points.iter().find(|p| p.0 == strength) {
@@ -3142,7 +3142,8 @@ impl<Message> Widget<Message, Theme, Renderer> for TuneCurve {
                 } else {
                     lerp(0.35 + 0.65 * i as f32 / self.steps.len() as f32)
                 };
-                segment(&mut shapes, x + (bottom - top - h) * SKEW, bottom - h, w, h, color);
+                // Fills its outline from the bottom: both lean about their own middle.
+                segment(&mut shapes, x - (bottom - top - h) * SKEW / 2.0, bottom - h, w, h, color);
             } else if self.current == Some(strength) && blink {
                 segment(&mut shapes, x, top, w, bottom - top, Color { a: 0.35, ..HEAD });
             }

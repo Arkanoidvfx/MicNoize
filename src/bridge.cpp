@@ -24,7 +24,7 @@ struct Mnr {
     std::atomic<unsigned> events{0},captured{0};
     std::atomic<unsigned> captureGeneration{0};
     std::atomic<bool> capturing{false};
-    bool locked=false,suspended=false;
+    bool locked=false,suspended=false,doubleClick=false;
     std::atomic<bool> sessionEnding{false};
     NOTIFYICONDATAW tray{};
     UINT taskbar=0;
@@ -425,7 +425,9 @@ static LRESULT CALLBACK shellProc(HWND w,UINT message,WPARAM wp,LPARAM lp) {
     switch(message) {
     case WM_APP+4: EndMenu();return 0;
     case WM_APP+5: applyTrayIcon(p);return 0;
-    case WM_APP+2: p->events.fetch_or(1);return 0;
+    // The window opens a moment later on the UI thread, and by then Windows no longer lets it come
+    // to the front. Take the foreground at the click: the process keeps it for that window.
+    case WM_APP+2: SetForegroundWindow(w);p->events.fetch_or(1);return 0;
     case WM_APP+3:
         p->tray.uFlags=NIF_INFO;
         wcscpy_s(p->tray.szInfoTitle,L"Mic Noize работает в трее");
@@ -437,7 +439,9 @@ static LRESULT CALLBACK shellProc(HWND w,UINT message,WPARAM wp,LPARAM lp) {
         wcscpy_s(p->tray.szInfo,wp?L"Проверьте, что он подключён. Mic Noize продолжает подключаться сам.":L"Mic Noize снова передаёт голос.");
         p->tray.dwInfoFlags=(wp?NIIF_WARNING:NIIF_INFO)|NIIF_RESPECT_QUIET_TIME;Shell_NotifyIconW(NIM_MODIFY,&p->tray);return 0;
     case WM_APP+1:
-        if(lp==WM_LBUTTONUP || lp==WM_LBUTTONDBLCLK) p->events.fetch_or(1);
+        // A double click is one opening: its second release would replace the window just opened.
+        if(lp==WM_LBUTTONDBLCLK) p->doubleClick=true;
+        if(lp==WM_LBUTTONUP && !std::exchange(p->doubleClick,false)) {SetForegroundWindow(w);p->events.fetch_or(1);}
         if(lp==WM_RBUTTONUP) {
             HMENU menu=CreatePopupMenu();
             AppendMenuW(menu,MF_STRING,1,L"Открыть Mic Noize");

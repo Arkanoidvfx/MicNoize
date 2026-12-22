@@ -3010,6 +3010,11 @@ impl App {
                     });
                     return window::raw_id::<Msg>(id).map(Msg::Keyed);
                 }
+                // Asked for by the user (tray, second launch): bring it to the front and focus it.
+                // Does nothing when the window already is in front.
+                if self.shown_at.is_some() {
+                    return window::gain_focus(id);
+                }
             }
             Msg::WindowFocus(id, focused) => {
                 if self.window == Some(id) {
