@@ -337,7 +337,7 @@ extern "C" uint32_t mnr_last_clip(Mnr* p,float* out,uint32_t capacity,uint32_t* 
     try {return p->engine.clipCopy(out,capacity,generation);} catch(...) {return 0;}
 }
 extern "C" int32_t mnr_pick_paths(int32_t mode,char* result,uint32_t capacity) {
-    if(mode<0 || mode>1 || !result || !capacity) return -1;
+    if(mode<0 || mode>2 || !result || !capacity) return -1;
     struct Com {HRESULT hr;Com():hr(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE)){}~Com(){if(SUCCEEDED(hr))CoUninitialize();}} com;
     IFileOpenDialog* dialog=nullptr;
     if(FAILED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog)))) {copy("File dialog unavailable",result,capacity);return -1;}
@@ -345,6 +345,11 @@ extern "C" int32_t mnr_pick_paths(int32_t mode,char* result,uint32_t capacity) {
     DWORD options=0;dialog->GetOptions(&options);
     options|=FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_FILEMUSTEXIST;
     if(mode==0) {options|=FOS_PICKFOLDERS;dialog->SetTitle(L"Папка со звуками");}
+    else if(mode==2) {
+        dialog->SetTitle(L"Скриншот");
+        COMDLG_FILTERSPEC filters[]={{L"Картинки (png, jpg, bmp, gif)",L"*.png;*.jpg;*.jpeg;*.bmp;*.gif"},{L"Все файлы",L"*.*"}};
+        dialog->SetFileTypes(2,filters);
+    }
     else {
         options|=FOS_ALLOWMULTISELECT;dialog->SetTitle(L"Добавить звуки");
         COMDLG_FILTERSPEC filters[]={{L"Звуки (mp3, wav, ogg)",L"*.mp3;*.wav;*.ogg"},{L"Все файлы",L"*.*"}};

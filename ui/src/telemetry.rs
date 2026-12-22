@@ -20,6 +20,7 @@ pub fn result<T>(data: &Path, feature: &str, value: &Result<T,String>) { support
 // Mic Noize has its own Worker and its own D1 database; the Moment Player Worker keeps
 // accepting `app_id = mic_noize` only as a fallback while the new one is being deployed.
 const ENDPOINT: &str = "https://micnoize-telemetry.arkanoidvfx.workers.dev/v1/ingest";
+const FEEDBACK: &str = "https://micnoize-telemetry.arkanoidvfx.workers.dev/v1/feedback";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 static SESSION: OnceLock<(Uuid, u64)> = OnceLock::new();
 
@@ -96,6 +97,26 @@ pub fn report(data: &Path, runtime: &Path, note: &str, perf: &str) -> Result<Str
     let count = events.len();
     send(data, events, Duration::from_secs(20))?;
     Ok(if dropped == 0 { format!("Отчёт отправлен ({count})") } else { format!("Отчёт отправлен ({count}, без {dropped} старейших частей логов)") })
+}
+
+/// The user's own message, exactly as written, with an optional screenshot. Nothing is queued: the
+/// form keeps the draft until the server has it.
+pub fn feedback(data: &Path, id: Uuid, message: &str, shot: Option<&crate::feedback::Shot>) -> Result<(), String> {
+    if !enabled() {
+        return Err("Отправка сообщений доступна только в установленной версии".into());
+    }
+    install_id(data);
+    let body = crate::feedback::body(id, message, own_label().as_deref(), shot);
+    post_signed(data, FEEDBACK, VERSION, &body, Duration::from_secs(30)).map(|_| ()).map_err(|error| feedback_error(&error))
+}
+fn feedback_error(error: &str) -> String {
+    if error.contains("HTTP 429") {
+        "Слишком много сообщений подряд. Попробуйте позже, текст останется здесь.".into()
+    } else if error.contains("HTTP ") {
+        format!("Сервер не принял сообщение ({}). Попробуйте позже, текст останется здесь.", error.split(';').next().unwrap_or(error))
+    } else {
+        "Нет связи с сервером. Проверьте интернет и нажмите «Отправить» ещё раз, текст останется здесь.".into()
+    }
 }
 
 /// Parts of at most `PART` UTF-16 units, broken at line ends where a line fits.
@@ -275,16 +296,19 @@ fn send(data: &Path, events: Vec<serde_json::Value>, timeout: Duration) -> Resul
     send_with_control(data, events, timeout, false, None).map(|_| ())
 }
 
+/// Makes this installation's id on first use; `post_signed` reads it back.
+fn install_id(data: &Path) {
+    let path = data.join("install-id.txt");
+    if std::fs::read_to_string(&path).ok().and_then(|s| Uuid::parse_str(s.trim()).ok()).is_none() {
+        let _ = std::fs::write(&path, Uuid::new_v4().to_string());
+    }
+}
+fn own_label() -> Option<String> {
+    support_label(&std::env::var("USERNAME").unwrap_or_default(), &std::env::var("COMPUTERNAME").unwrap_or_default())
+}
+
 fn send_with_control(data: &Path, events: Vec<serde_json::Value>, timeout: Duration, control_only: bool, diagnostic_id: Option<&str>) -> Result<serde_json::Value, String> {
-    let install_path = data.join("install-id.txt");
-    let _install_id = std::fs::read_to_string(&install_path)
-        .ok()
-        .and_then(|s| Uuid::parse_str(s.trim()).ok())
-        .unwrap_or_else(|| {
-            let id = Uuid::new_v4();
-            let _ = std::fs::write(&install_path, id.to_string());
-            id
-        });
+    install_id(data);
     let sampled = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?;
@@ -311,10 +335,7 @@ fn send_with_control(data: &Path, events: Vec<serde_json::Value>, timeout: Durat
         "session_id": session.to_string(),
         "session_started_at": started_iso,
         "app_version": VERSION,
-        "support_identity": support_label(
-            &std::env::var("USERNAME").unwrap_or_default(),
-            &std::env::var("COMPUTERNAME").unwrap_or_default(),
-        ).map(|label| json!({"enabled": true, "source": "windows", "label": label})),
+        "support_identity": own_label().map(|label| json!({"enabled": true, "source": "windows", "label": label})),
         "events": events
     }))
     .map_err(|e| e.to_string())?;
@@ -333,6 +354,9 @@ fn scrub_text(text:&str)->String {
 
 fn post_body(data: &Path, body: &[u8], timeout: Duration) -> Result<serde_json::Value, String> {
     let parsed: serde_json::Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    post_signed(data, ENDPOINT, parsed["app_version"].as_str().unwrap_or(VERSION), body, timeout)
+}
+fn post_signed(data: &Path, url: &str, version: &str, body: &[u8], timeout: Duration) -> Result<serde_json::Value, String> {
     let install_id = std::fs::read_to_string(data.join("install-id.txt")).map_err(|e| e.to_string())?;
     let install_id = Uuid::parse_str(install_id.trim()).map_err(|e| e.to_string())?;
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
@@ -343,11 +367,11 @@ fn post_body(data: &Path, body: &[u8], timeout: Duration) -> Result<serde_json::
     let hmac = hex::encode(mac.finalize().into_bytes());
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).build().into();
     let mut response = agent
-        .post(ENDPOINT)
+        .post(url)
         .header("Content-Type", "application/json")
         .header("X-App-Id", "mic_noize")
         .header("X-Install-Id", &install_id.to_string())
-        .header("X-App-Version", parsed["app_version"].as_str().unwrap_or(VERSION))
+        .header("X-App-Version", version)
         .header("X-Schema-Version", "2")
         .header("X-Timestamp", &timestamp.to_string())
         .header("X-Hmac", &hmac)

@@ -128,7 +128,7 @@ int main(){try{
             "Sound seek validation");
         mnr_sound_clear(p);
         require(mnr_sound_gain(p,2,0.5f)==0,"Clear kept clips");
-        require(mnr_pick_paths(2,error,sizeof(error))==-1,"Invalid picker mode accepted");
+        require(mnr_pick_paths(3,error,sizeof(error))==-1,"Invalid picker mode accepted");
     }
     require(!mnr_start(p,"",0,"TAG",3,2,40,5,-1,1,error,sizeof(error)),"Invalid input accepted");
     mnr_snapshot(p,&s,error,sizeof(error),1);require(s.state==5&&strstr(error,"Invalid audio settings"),"Error lost at ABI boundary");

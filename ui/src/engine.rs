@@ -122,8 +122,14 @@ unsafe extern "C" {
 }
 /// Modal Windows picker; blocks the calling thread, so run it from a background task.
 pub fn pick_paths(folder: bool) -> Result<Vec<std::path::PathBuf>, String> {
+    pick(if folder { 0 } else { 1 })
+}
+pub fn pick_picture() -> Result<Option<std::path::PathBuf>, String> {
+    pick(2).map(|paths| paths.into_iter().next())
+}
+fn pick(mode: i32) -> Result<Vec<std::path::PathBuf>, String> {
     let mut b = vec![0u8; 65536];
-    match unsafe { mnr_pick_paths(if folder { 0 } else { 1 }, b.as_mut_ptr().cast(), b.len() as u32) } {
+    match unsafe { mnr_pick_paths(mode, b.as_mut_ptr().cast(), b.len() as u32) } {
         1 => Ok(decoded(&b)
             .lines()
             .filter(|l| !l.is_empty())

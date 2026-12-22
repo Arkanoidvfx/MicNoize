@@ -33,20 +33,22 @@ fn guide_shot<'a>(image: widget::image::Handle) -> Element<'a, Msg> {
     .into()
 }
 fn embedded_png(png_bytes: &'static [u8]) -> widget::image::Handle {
-    {
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-        let mut reader = decoder.read_info().expect("embedded guide PNG");
-        let mut bytes = vec![0; reader.output_buffer_size().expect("guide size")];
-        let info = reader.next_frame(&mut bytes).expect("guide pixels");
-        bytes.truncate(info.buffer_size());
-        let rgba = match info.color_type {
-            png::ColorType::Rgba => bytes,
-            png::ColorType::Rgb => bytes.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
-            _ => panic!("guide must be an RGB or RGBA PNG"),
-        };
-        widget::image::Handle::from_rgba(info.width, info.height, rgba)
-    }
+    decode_png(png_bytes).expect("embedded guide PNG")
+}
+/// An RGB or RGBA picture; anything else is `None`.
+pub fn decode_png(png_bytes: &[u8]) -> Option<widget::image::Handle> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut bytes = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut bytes).ok()?;
+    bytes.truncate(info.buffer_size());
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes,
+        png::ColorType::Rgb => bytes.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        _ => return None,
+    };
+    Some(widget::image::Handle::from_rgba(info.width, info.height, rgba))
 }
 
 // Keep an off-screen keyboard target mounted without mounting every row on the way to it.
@@ -172,6 +174,7 @@ mod glyph {
     pub const BACK: &str = "\u{E72B}";
     pub const MORE: &str = "\u{E712}";
     pub const OPEN: &str = "\u{E8A7}";
+    pub const HELP: &str = "\u{E897}";
 }
 fn icon<'a>(glyph: &'a str, size: u32, color: Color) -> widget::Text<'a> {
     text(glyph).size(size).color(color).font(Font::with_name("Segoe MDL2 Assets"))
@@ -815,7 +818,8 @@ impl App {
         .padding([14, 10])
         .width(196)
         .height(Length::Fill);
-        if self.update_notice() || self.ready_preview.is_some() {
+        // With automatic updates the card comes only for a restart started from the settings.
+        if self.update_notice() || self.ready_preview.is_some() || self.restart.is_some() {
             // The celebration's layer only while it plays: the card keeps its widget state.
             let mut card = widget::stack![self.ready_card()];
             if self.ready_clock().present() {
@@ -2579,6 +2583,20 @@ impl App {
             .spacing(8)
             .align_y(iced::Center),
             caption("Версия, видеокарта, состояние и последние строки каждого лога. Имя пользователя Windows заменено."),
+            numbers(
+                format!(
+                    "NVIDIA {:.2} мс   очередь {:.1} мс   пропуски {} / {}   pitch {:.1} мс (макс {:.2} мс)",
+                    self.snapshot.process_ms, self.snapshot.queue_ms, self.snapshot.underruns, self.snapshot.drops, self.snapshot.pitch_delay_ms, self.snapshot.pitch_max_ms
+                ),
+                13,
+                DIM,
+            ),
+            row![
+                action(medium("Карточка обновления", 13, INK), Msg::ReadyPreview, self.focus == focus::settings::READY_PREVIEW, false),
+                self.risky(Ask::Rehearse, "Показ без установки: карточка и полная анимация.", "Анимация…", focus::settings::REHEARSE),
+            ]
+            .spacing(12)
+            .align_y(iced::Center),
             card(report),
         ]
         .spacing(12)
@@ -3061,30 +3079,38 @@ impl App {
     }
     fn settings_view(&self) -> Element<'_, Msg> {
         use focus::settings::*;
-        let locked = self.running() || self.busy;
-        let route: Element<'_, Msg> = if locked {
-            column![
-                row![label("Микрофон", 12, FAINT).width(150), label(self.input.as_ref().map(|d| d.name.clone()).unwrap_or_default(), 13, INK)],
-                row![label("Передать голос в", 12, FAINT).width(150), label(self.output.as_ref().map(|d| d.name.clone()).unwrap_or_default(), 13, INK)],
-                row![label("Модель", 12, FAINT).width(150), label(format!("Denoiser v{}  ·  буфер {} мс", self.version, self.buffer), 13, INK)],
-                caption("Выход и модель меняются, пока обработка остановлена."),
+        if self.feedback.open {
+            return self.feedback_view();
+        }
+        if self.repair_confirm {
+            return self.repair_view();
+        }
+        let field = |name: &'static str| label(name, 12, FAINT).width(150);
+        let mut route = column![
+            row![
+                field("Микрофон"),
+                frame(repaint(self.input.as_ref().map(ToString::to_string), pick_list(self.inputs.as_slice(), self.input.as_ref(), Msg::Input).placeholder("Микрофон отключён / не выбран").width(Length::Fill).text_size(13).style(device_style)), self.focus == INPUT),
             ]
-            .spacing(8)
-            .into()
+            .align_y(iced::Center),
+        ]
+        .spacing(8);
+        if self.running() || self.busy {
+            let fixed = |name, value: String| row![field(name), icon(glyph::LOCK, 10, FAINT), Space::new().width(8), label(value, 13, INK)].align_y(iced::Center);
+            route = route
+                .push(fixed("Передать голос в", self.output.as_ref().map(|d| d.name.clone()).unwrap_or_default()))
+                .push(fixed("Модель", format!("Denoiser v{}, буфер {} мс", self.version, self.buffer)))
+                .push(caption("Выход и модель закреплены, пока голос обрабатывается: случайный клик его не оборвёт."));
         } else {
-            column![
-                row![
-                    label("Микрофон", 12, FAINT).width(150),
-                    frame(repaint(self.input.as_ref().map(ToString::to_string), pick_list(self.inputs.as_slice(), self.input.as_ref(), Msg::Input).placeholder("Микрофон отключён / не выбран").width(Length::Fill).text_size(13).style(device_style)), self.focus == INPUT),
-                ]
-                .align_y(iced::Center),
-                row![
-                    label("Передать голос в", 12, FAINT).width(150),
+            route = route
+                .push(row![
+                    field("Передать голос в"),
                     frame(repaint(self.output.as_ref().map(ToString::to_string), pick_list(self.outputs.as_slice(), self.output.as_ref(), Msg::Output).placeholder("Выберите выход").width(Length::Fill).text_size(13).style(device_style)), self.focus == OUTPUT),
                 ]
-                .align_y(iced::Center),
-                row![
-                    label("Модель", 12, FAINT).width(150),
+                .align_y(iced::Center));
+            // Without a driver its install takes this row: the page has no height for both.
+            if self.driver_ready {
+                route = route.push(row![
+                    field("Модель"),
                     frame(repaint(self.version, pick_list([1, 2], Some(self.version), Msg::Version).width(90).style(device_style)), self.focus == VERSION),
                     label("v2 экспериментальная", 12, FAINT),
                     Space::new().width(Length::Fill),
@@ -3092,117 +3118,254 @@ impl App {
                     frame(repaint(self.buffer, pick_list([10, 20, 30, 40, 60, 80], Some(self.buffer), Msg::Buffer).width(80).style(device_style)), self.focus == BUFFER),
                 ]
                 .spacing(10)
-                .align_y(iced::Center),
-            ]
-            .spacing(8)
-            .into()
-        };
-        // Every on/off preference of the app itself, in one place.
-        let app_settings = column![
-            row![frame(switch(self.app_autostart, Msg::AppAutostart, true), self.focus == APP_AUTOSTART), label("Запускать Mic Noize вместе с Windows (в трее)", 13, INK)].spacing(8).align_y(iced::Center),
-            row![frame(switch(self.pixel_shift, Msg::PixelShift, true), self.focus == PIXEL_SHIFT), label("Пиксельный переход между разделами", 13, INK)].spacing(8).align_y(iced::Center),
-            row![frame(switch(self.slider_idle, Msg::SliderIdle, true), self.focus == SLIDER_IDLE), label("Волна и прогрев ползунков", 13, INK)].spacing(8).align_y(iced::Center),
-        ]
-        .spacing(8);
-        // The virtual microphone is where the voice goes: it reads as one more row of the route,
-        // aligned with «Передать голос в», with its own actions at the row's end.
-        let state = label(self.device_state.label(), 13, match self.device_state {
-            engine::DeviceState::Ready => GREEN,
-            engine::DeviceState::UserAction => RED,
-            _ => DIM,
-        });
-        let mut status = row![label("Виртуальный микрофон", 12, FAINT).width(150), state, Space::new().width(Length::Fill)]
-            .spacing(8)
-            .align_y(iced::Center);
-        if !self.repair_confirm {
-            status = status
-                .push(
-                    action(medium(if self.repair_resume.is_some() { "Восстанавливаем…" } else { "Восстановить устройство" }, 13, INK), Msg::Repair, self.focus == REPAIR, false)
-                        .on_press_maybe((!self.driver_installing && !self.core_installing && !self.quitting && !self.apply_pending).then_some(Msg::Repair)),
-                )
-                .push(action(medium("Обновить устройства", 13, INK), Msg::Refresh, self.focus == REFRESH, false));
-        }
-        let mut device = column![status].spacing(8);
-        if !self.device_detail.is_empty() {
-            device = device.push(row![Space::new().width(150), label(&self.device_detail, 12, FAINT)].spacing(8));
-        }
-        if !self.driver_ready {
-            device = device.push(label("Виртуальный микрофон не установлен: Windows запросит права администратора.", 12, DIM)).push(
-                action(medium(if self.driver_installing { "Устанавливаем…" } else { "Установить виртуальный микрофон" }, 13, INK), Msg::InstallDriver, self.focus == DRIVER, false)
-                    .on_press_maybe((!self.driver_installing && !self.core_installing).then_some(Msg::InstallDriver)),
-            );
-            if !self.driver_error.is_empty() {
-                device = device.push(label(&self.driver_error, 12, RED));
+                .align_y(iced::Center));
             }
         }
-        let device = if self.repair_confirm {
-            device.push(
+        if self.driver_ready && !self.device_detail.is_empty() {
+            route = route.push(caption(&self.device_detail));
+        }
+        if !self.driver_ready {
+            route = route.push(
+                row![
+                    if self.driver_error.is_empty() {
+                        label("Без виртуального микрофона вас не услышат. Windows попросит права администратора.", 12, DIM)
+                    } else {
+                        label(&self.driver_error, 12, RED)
+                    }
+                    .width(Length::Fill),
+                    action(medium(if self.driver_installing { "Устанавливаем…" } else { "Установить микрофон" }, 13, ORANGE_DARK), Msg::InstallDriver, self.focus == DRIVER, true)
+                        .on_press_maybe((!self.driver_installing && !self.core_installing).then_some(Msg::InstallDriver)),
+                ]
+                .spacing(12)
+                .align_y(iced::Center),
+            );
+        }
+        let state = row![
+            label("Виртуальный микрофон:", 12, FAINT),
+            label(self.device_state.label(), 13, match self.device_state {
+                engine::DeviceState::Ready => GREEN,
+                engine::DeviceState::UserAction => RED,
+                _ => DIM,
+            }),
+        ]
+        .spacing(6)
+        .align_y(iced::Center);
+
+        let option = |on, message: fn(bool) -> Msg, id, name: &'static str| {
+            row![frame(switch(on, message, true), self.focus == id), label(name, 13, INK)].spacing(8).align_y(iced::Center)
+        };
+        let preferences = column![
+            option(self.app_autostart, Msg::AppAutostart, APP_AUTOSTART, "Запускать с Windows (в трее)"),
+            option(self.pixel_shift, Msg::PixelShift, PIXEL_SHIFT, "Анимация смены раздела"),
+            option(self.slider_idle, Msg::SliderIdle, SLIDER_IDLE, "Анимация ползунков"),
+        ]
+        .spacing(6);
+        // The version stands in the title bar.
+        let check = action(medium(if self.update_checking { "Проверка…" } else { "Проверить" }, 12, if self.update_checking { FAINT } else { INK }), Msg::UpdateCheck, self.focus == UPDATE, false)
+            .padding([3, 10])
+            .on_press_maybe((!self.update_checking).then_some(Msg::UpdateCheck));
+        let updates = column![
+            option(self.auto_update, Msg::AutoUpdate, AUTO_UPDATE, "Обновлять автоматически"),
+            (!self.update_status.is_empty()).then(|| label(&self.update_status, 12, if self.update_ready { GREEN } else { DIM })),
+            if self.update_ready {
+                Element::from(action(container(medium("Обновить сейчас", 13, ORANGE_DARK)).center_x(Length::Fill), Msg::ApplyUpdate, self.focus == UPDATE_NOW, true)
+                    .width(Length::Fill)
+                    .on_press_maybe(self.can_apply_update().then_some(Msg::ApplyUpdate)))
+            } else {
+                caption(if self.auto_update {
+                    "Ставятся сами, когда окно неактивно и вы не в игре."
+                } else {
+                    "Готовое обновление появится здесь и в меню слева."
+                })
+                .into()
+            },
+        ]
+        .spacing(6);
+
+        // From the harmless step to the last one; every button names its result, all the same
+        // width and a row apart.
+        let step = |name: &'static str, hint: &'static str, button: widget::Button<'static, Msg>| {
+            row![column![medium(name, 13, INK), caption(hint)].spacing(2).width(Length::Fill), button.width(HELP_W)]
+                .spacing(12)
+                .align_y(iced::Center)
+        };
+        // One orange button at a time: the driver, then a ready update, then the report.
+        let report = self.driver_ready && !self.update_ready;
+        let centered = |name: &'static str, color| container(medium(name, 13, color)).center_x(Length::Fill);
+        let repair_free = !self.driver_installing && !self.core_installing && !self.quitting && !self.apply_pending;
+        let logs = action(row![icon(glyph::LOGS, 11, INK), medium("Логи", 12, INK)].spacing(6).align_y(iced::Center), Msg::Page(5), self.focus == LOGS, false).padding([3, 10]);
+        let help = column![
+            heading_row(glyph::HELP, "Что-то не работает?", logs.into()),
+            step("Нет нужного устройства", "Поищем заново, голос не прервётся.", action(centered("Обновить устройства", INK), Msg::Refresh, self.focus == REFRESH, false)),
+            step("Вас не слышно в Discord", "Проверим виртуальный микрофон. Сначала спросим.",
+                action(centered(if self.repair_resume.is_some() { "Восстанавливаем…" } else { "Восстановить…" }, INK), Msg::Repair, self.focus == REPAIR, false)
+                    .on_press_maybe(repair_free.then_some(Msg::Repair))),
+            step("Не помогло", "Напишите мне и приложите скриншот.",
+                action(centered("Сообщить о проблеме", if report { ORANGE_DARK } else { INK }), Msg::FeedbackOpen(true), self.focus == FEEDBACK, report)),
+        ]
+        .spacing(14);
+        // Fits both windows unscrolled: `settings_never_scroll`.
+        column![
+            title("Настройки"),
+            card(column![heading_row(glyph::MIC, "Микрофон и выход", state.into()), route].spacing(10)),
+            row![
                 column![
-                    bold("Восстановление устройства", 15, INK),
-                    label("Обработка микрофона и наушников будет остановлена на время проверки. Текущая линия сохранится, если перенос не требуется.", 12, DIM),
-                    row![frame(switch(self.repair_lines, Msg::RepairLines, true), self.focus == REPAIR_LINES), label("Освободить место для наушников и перенести старые линии Mic Noize", 13, INK)].spacing(8).align_y(iced::Center),
-                    label("Стандартный вход TAG Microphone будет освобождён, в том числе после перезагрузок. При переносе старой линии Mic Noize её потребуется снова выбрать в Discord и других программах. Физический микрофон не меняется.", 12, DIM),
-                    row![frame(switch(self.repair_reinstall, Msg::RepairReinstall, true), self.focus == REPAIR_REINSTALL), label("Разрешить переустановку драйвера, если проверка и перезапуск не помогут", 13, INK)].spacing(8).align_y(iced::Center),
-                    label("При переустановке Windows запросит права администратора. Устройство может получить новый идентификатор — тогда его нужно снова выбрать в Discord и других программах.", 12, DIM),
+                    card(column![heading_row(glyph::SETTINGS, "Приложение", Space::new().into()), preferences].spacing(8)),
+                    card(column![heading_row(glyph::SAVE, "Обновления", check.into()), updates].spacing(8)),
+                ]
+                .spacing(14)
+                .width(Length::FillPortion(2)),
+                column![
+                    card(help),
+                    container(self.risky(Ask::Quit, "Крестик прячет окно в трей, голос продолжает работать.", "Выйти…", QUIT)).padding([0, 16]),
+                ]
+                .spacing(14)
+                .width(Length::FillPortion(3)),
+            ]
+            .spacing(14),
+        ]
+        .spacing(14)
+        .into()
+    }
+    /// A button that stops the voice asks in its own row first. «Отмена» stands exactly where the
+    /// pressed button was, so a double click cancels.
+    fn risky<'a>(&self, ask: Ask, hint: &'a str, name: &'a str, id: usize) -> Element<'a, Msg> {
+        use focus::settings::{ASK_NO, ASK_YES};
+        let button = |name, message, id| action(container(medium(name, 13, INK)).center_x(Length::Fill), message, self.focus == id, false).width(120);
+        if self.ask == Some(ask) {
+            let (question, yes, message) = match ask {
+                Ask::Quit => ("Выйти? Вас перестанут слышать.", "Выйти", Msg::Quit),
+                Ask::Rehearse => ("Программа перезапустится, голос прервётся.", "Показать", Msg::RehearseUpdate),
+            };
+            row![
+                label(question, 13, INK).width(Length::Fill),
+                action(medium(yes, 13, RED), message, self.focus == ASK_YES, false),
+                button("Отмена", Msg::Ask(None), ASK_NO),
+            ]
+        } else {
+            row![caption(hint).width(Length::Fill), button(name, Msg::Ask(Some(ask)), id)]
+        }
+        .spacing(12)
+        .height(36)
+        .align_y(iced::Center)
+        .into()
+    }
+    /// The device repair takes the whole page: nothing else is there to click by mistake.
+    fn repair_view(&self) -> Element<'_, Msg> {
+        use focus::settings::*;
+        let option = |on, message: fn(bool) -> Msg, id, name: &'static str, hint: &'static str| {
+            column![
+                row![frame(switch(on, message, true), self.focus == id), label(name, 13, INK)].spacing(8).align_y(iced::Center),
+                container(label(hint, 12, DIM)).padding(iced::Padding { left: 54.0, ..Default::default() }),
+            ]
+            .spacing(4)
+        };
+        column![
+            title("Восстановить устройство"),
+            card(
+                column![
+                    label("Проверим виртуальный микрофон и перезапустим его. На это время микрофон и наушники Mic Noize замолчат, потом включатся сами.", 14, INK),
+                    label("Обычно этого хватает. Пункты ниже нужны, если простая проверка не помогла.", 12, DIM),
+                    option(self.repair_lines, Msg::RepairLines, REPAIR_LINES, "Освободить место для наушников и перенести старые линии Mic Noize",
+                        "Стандартный вход TAG Microphone будет освобождён, в том числе после перезагрузок. После переноса старой линии Mic Noize её нужно снова выбрать в Discord и других программах. Физический микрофон не меняется."),
+                    option(self.repair_reinstall, Msg::RepairReinstall, REPAIR_REINSTALL, "Разрешить переустановку драйвера, если проверка и перезапуск не помогут",
+                        "Windows запросит права администратора. Устройство может получить новый идентификатор: тогда его нужно снова выбрать в Discord и других программах."),
                     row![
                         action(medium("Восстановить", 13, ORANGE_DARK), Msg::RepairConfirm, self.focus == REPAIR_CONFIRM, true),
                         action(medium("Отмена", 13, INK), Msg::RepairCancel, self.focus == REPAIR_CANCEL, false),
                     ]
-                    .spacing(8),
+                    .spacing(12),
+                ]
+                .spacing(16),
+            ),
+        ]
+        .spacing(14)
+        .into()
+    }
+    /// «Сообщить о проблеме»: the message, a screenshot from a file, the clipboard or a drop, send.
+    fn feedback_view(&self) -> Element<'_, Msg> {
+        use focus::feedback::*;
+        let form = &self.feedback;
+        let free = !form.sending && !form.picking;
+        let back = action(row![icon(glyph::BACK, 11, INK), label("Настройки", 13, INK)].spacing(8).align_y(iced::Center), Msg::FeedbackOpen(false), self.focus == BACK, false);
+        let mut editor = widget::text_editor(&form.text)
+            .id("feedback-text")
+            .placeholder("Например: друзья слышат треск, когда я запускаю игру.")
+            .size(14)
+            .padding(12)
+            .height(169)
+            .style(|_, status| {
+                use widget::text_editor::Status;
+                widget::text_editor::Style {
+                    background: BG.into(),
+                    border: Border {
+                        color: match status {
+                            Status::Focused { .. } => ORANGE,
+                            Status::Hovered => Color::from_rgb8(0x6B, 0x6C, 0x73),
+                            _ => EDGE,
+                        },
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    placeholder: FAINT,
+                    value: INK,
+                    selection: Color { a: 0.35, ..ORANGE },
+                }
+            });
+        if !form.sending {
+            editor = editor.on_action(Msg::FeedbackEdit);
+        }
+        let length = form.length();
+        let over = length > crate::feedback::MESSAGE_MAX;
+        let counter = if over { label(format!("{length} из {}: сократите текст", crate::feedback::MESSAGE_MAX), 12, RED) } else { caption("") };
+        // The place of the preview is there from the start: attaching a picture moves nothing.
+        let slot = |content: Element<'static, Msg>| {
+            container(content).center_x(258).center_y(146).style(|_| container::Style { background: Some(BG.into()), border: Border { color: EDGE, width: 1.0, radius: 8.0.into() }, ..Default::default() })
+        };
+        let shot = match &form.shot {
+            Some((_, preview)) => row![
+                slot(widget::image(preview.clone()).content_fit(iced::ContentFit::ScaleDown).into()),
+                column![
+                    label("Скриншот приложен", 13, INK),
+                    action(medium("Убрать", 13, INK), Msg::FeedbackShotRemove, self.focus == REMOVE, false).on_press_maybe(free.then_some(Msg::FeedbackShotRemove)),
                 ]
                 .spacing(8),
-            )
-        } else {
-            device
+            ],
+            None => row![
+                slot(caption(if form.picking { "Открываем…" } else { "Перетащите картинку в окно" }).into()),
+                column![
+                action(medium("Выбрать файл", 13, INK), Msg::FeedbackFile, self.focus == FILE, false).on_press_maybe(free.then_some(Msg::FeedbackFile)),
+                action(medium("Вставить из буфера", 13, INK), Msg::FeedbackPaste, self.focus == PASTE, false).on_press_maybe(free.then_some(Msg::FeedbackPaste)),
+                caption("Снять часть экрана: Win+Shift+S, затем Ctrl+V здесь."),
+                ]
+                .spacing(8),
+            ],
+        }
+        .spacing(14)
+        .align_y(iced::Center);
+        let note: Element<'_, Msg> = match &form.note {
+            Some((tone, text)) => label(text, 13, if *tone == Tone::Error { RED } else { GREEN }).width(Length::Fill).into(),
+            None => caption("Вместе с сообщением уйдут версия программы, имя пользователя и имя компьютера.").width(Length::Fill).into(),
         };
-        // The version stands in the title bar; manual restart stays in the rail's ready card.
-        // «Анимация обновления» plays «Перезапустить» → update window → restart for real,
-        // without installing; «Карточка обновления» shows the ready card's celebration.
-        let updates = column![
-            row![frame(switch(self.auto_update, Msg::AutoUpdate, true), self.focus == AUTO_UPDATE), label("Обновлять автоматически", 13, INK)].spacing(8).align_y(iced::Center),
-            label("Установка с перезапуском программы", 12, FAINT),
-            label(&self.update_status, 12, if self.update_ready { GREEN } else { FAINT }),
-            action(medium(if self.update_checking { "Проверка…" } else { "Проверить обновления" }, 13, if self.update_checking { FAINT } else { INK }), Msg::UpdateCheck, self.focus == UPDATE, false)
-                .on_press_maybe((!self.update_checking).then_some(Msg::UpdateCheck)),
-            row![
-                action(medium("Анимация обновления", 13, INK), Msg::RehearseUpdate, self.focus == REHEARSE, false),
-                action(medium("Карточка обновления", 13, INK), Msg::ReadyPreview, self.focus == READY_PREVIEW, false),
-            ]
-            .spacing(8),
-        ]
-        .spacing(8);
-        // Numbers on the left; the support report and quitting close the page at bottom right.
-        let diagnostics = row![
-            column![
-                numbers(format!("NVIDIA {:.2} мс   очередь {:.1} мс", self.snapshot.process_ms, self.snapshot.queue_ms), 13, DIM),
-                numbers(
-                    format!(
-                        "пропуски {} / {}   pitch {:.1} мс (макс {:.2} мс)",
-                        self.snapshot.underruns, self.snapshot.drops, self.snapshot.pitch_delay_ms, self.snapshot.pitch_max_ms
-                    ),
-                    13,
-                    DIM,
-                ),
-                caption("Буфер — запас от обрывов, не полная задержка. Pitch добавляет задержку только при удержании."),
-            ]
-            .spacing(6)
-            .width(Length::Fill),
-            action(row![icon(glyph::LOGS, 12, INK), label("Логи и отчёт", 13, INK)].spacing(8).align_y(iced::Center), Msg::Page(5), self.focus == LOGS, false),
-            action(medium("Выход из Mic Noize", 13, INK), Msg::Quit, self.focus == QUIT, false),
-        ]
-        .spacing(8)
-        .align_y(iced::Bottom);
-        // Route and device in one card, preferences beside updates, diagnostics last: the page
-        // fits the default window unscrolled.
         column![
-            title("Настройки"),
-            card(column![heading_row(glyph::MIC, "Микрофон и выход", Space::new().into()), route, device].spacing(10)),
+            row![back, title("Сообщить о проблеме")].spacing(14).align_y(iced::Center),
+            card(
+                column![
+                    row![bold("Что случилось?", 14, INK), Space::new().width(Length::Fill), counter].align_y(iced::Center),
+                    editor,
+                    bold("Скриншот, если есть", 14, INK),
+                    shot,
+                ]
+                .spacing(10),
+            ),
             row![
-                card(column![heading_row(glyph::SETTINGS, "Приложение", Space::new().into()), app_settings].spacing(10)).width(Length::FillPortion(1)),
-                card(column![heading_row(glyph::SAVE, "Обновления", Space::new().into()), updates].spacing(10)).width(Length::FillPortion(1)),
+                note,
+                action(medium(if form.sending { "Отправляем…" } else { "Отправить" }, 14, ORANGE_DARK), Msg::FeedbackSend, self.focus == SEND, true)
+                    .padding([9, 22])
+                    .on_press_maybe(form.ready().then_some(Msg::FeedbackSend)),
             ]
-            .spacing(14),
-            card(column![heading_row(glyph::CHIP, "Диагностика", Space::new().into()), diagnostics].spacing(10)),
+            .spacing(14)
+            .align_y(iced::Center),
         ]
         .spacing(14)
         .into()
@@ -3280,6 +3443,8 @@ impl App {
     }
 }
 
+/// Buttons of «Что-то не работает?», one under another. Engine and host messages name the first two.
+const HELP_W: f32 = 176.0;
 const ROW_HEIGHT: f32 = 34.0;
 const ROW_SPACING: f32 = 2.0;
 /// m:ss for clip lengths and playback position.
@@ -4014,6 +4179,77 @@ mod tests {
         }
         assert!(bad.is_empty(), "{} states scroll:\n{}", bad.len(), bad.join("\n"));
     }
+    /// Every state of «Настройки» and its two forms, with the longest texts they get.
+    fn settings_states(app: &mut App, check: &mut dyn FnMut(&App, &str)) {
+        app.details = true;
+        app.inputs = vec![Device { id: "mic".into(), name: "Microphone (HyperX QuadCast S)".into() }];
+        app.input = app.inputs.first().cloned();
+        app.outputs = vec![Device { id: "TAG".into(), name: "Mic Noize Microphone (TAG Virtual Audio Driver)".into() }];
+        app.output = app.outputs.first().cloned();
+        app.core_present = true;
+        let error = "Прослушивание: устройство Windows по умолчанию недоступно, выберите другое и повторите";
+        for (name, state, driver, message) in [("", 2, true, ""), ("-idle", 0, true, ""), ("-error", 2, true, error), ("-driver", 0, false, ""), ("-worst", 0, false, error)] {
+            (app.snapshot.state, app.driver_ready, app.message) = (state, driver, message.into());
+            app.device_state = if driver { engine::DeviceState::Ready } else { engine::DeviceState::UserAction };
+            (app.device_detail, app.driver_error) = if name == "-worst" { ("Виртуальный микрофон не отвечает; нажмите «Обновить устройства» для проверки.".into(), "Установка отменена в окне Windows.".into()) } else { Default::default() };
+            check(app, &format!("settings{name}"));
+        }
+        (app.update_ready, app.auto_update, app.update_status) = (true, true, crate::UPDATE_WAITING.into());
+        check(app, "settings-worst-update");
+        (app.snapshot.state, app.driver_ready, app.device_state) = (2, true, engine::DeviceState::Ready);
+        (app.device_detail, app.driver_error, app.message) = Default::default();
+        check(app, "settings-update");
+        app.auto_update = false;
+        check(app, "settings-update-manual");
+        (app.update_ready, app.auto_update) = (false, true);
+        app.update_status.clear();
+        app.ask = Some(crate::Ask::Quit);
+        check(app, "settings-quit");
+        app.ask = None;
+        app.repair_confirm = true;
+        for (name, message) in [("repair", ""), ("repair-error", error)] {
+            app.message = message.into();
+            check(app, name);
+        }
+        app.repair_confirm = false;
+        app.feedback = crate::Feedback::new();
+        app.feedback.open = true;
+        app.message.clear();
+        check(app, "feedback");
+        app.feedback.text = widget::text_editor::Content::with_text(&"Друзья слышат треск, когда я запускаю игру. Появилось после обновления.\n".repeat(80));
+        let preview = widget::image::Handle::from_rgba(256, 144, [90, 96, 110, 255].repeat(256 * 144));
+        app.feedback.shot = Some((crate::feedback::Shot { jpeg: String::new(), preview: vec![] }, preview));
+        app.feedback.note = Some((Tone::Error, "Сервер не отвечает. Сообщение осталось здесь, попробуйте ещё раз.".into()));
+        app.message = error.into();
+        check(app, "feedback-worst");
+        app.message.clear();
+        app.feedback = crate::Feedback::new();
+        app.details = false;
+        app.logs_page = true;
+        check(app, "logs");
+        app.ask = Some(crate::Ask::Rehearse);
+        check(app, "logs-ask");
+        app.ask = None;
+        app.logs_page = false;
+    }
+    #[test]
+    fn settings_never_scroll() {
+        for font in tacho::UI_FONTS {
+            iced_tiny_skia::graphics::text::font_system().write().unwrap().load_font(std::borrow::Cow::Borrowed(font));
+        }
+        let (mut app, _) = App::from_settings(Settings::for_test("")).unwrap().unwrap();
+        let mut bad = vec![];
+        settings_states(&mut app, &mut |app, name| {
+            for window in [Size::new(960.0, 680.0), Size::new(1040.0, 740.0)] {
+                let over = page_overflow(app, window);
+                assert!(over.is_finite());
+                if over > 0.0 {
+                    bad.push(format!("{over:>6.1} px at {}: {name}", window.width));
+                }
+            }
+        });
+        assert!(bad.is_empty(), "{} states scroll:\n{}", bad.len(), bad.join("\n"));
+    }
     #[test]
     #[ignore]
     fn design_snapshots() {
@@ -4424,8 +4660,13 @@ mod tests {
         render(&app, "rvc-advanced");
         app.rvc_advanced = false;
         app.rvc_page = false;
+        settings_states(&mut app, &mut |app, name| {
+            render(app, name);
+            window.set((960.0, 680.0));
+            render(app, &format!("{name}-min"));
+            window.set((1040.0, 740.0));
+        });
         app.details = true;
-        render(&app, "settings");
         app.auto_update = true;
         app.update_status = crate::UPDATE_WAITING.into();
         app.focus = focus::settings::AUTO_UPDATE;
@@ -4436,9 +4677,6 @@ mod tests {
         render(&app, "settings-auto-update-small-200pct");
         window.set((1040.0, 740.0));
         scale.set(1.0);
-        app.details = false;
-        app.logs_page = true;
-        render(&app, "logs");
     }
     #[test]
     fn sound_rows_stay_bounded_with_distant_focus() {

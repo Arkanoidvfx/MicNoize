@@ -4,6 +4,7 @@ mod component_install;
 mod components;
 mod cpu_denoise;
 mod engine;
+mod feedback;
 mod logs;
 mod paths;
 mod rvc;
@@ -363,6 +364,20 @@ mod focus {
         pub const PIXEL_SHIFT: usize = 97;
         pub const SLIDER_IDLE: usize = 98;
         pub const READY_PREVIEW: usize = 88;
+        pub const FEEDBACK: usize = 106;
+        /// The two answers of `App::ask`, on whichever page it asks.
+        pub const ASK_YES: usize = 107;
+        pub const ASK_NO: usize = 108;
+        pub const UPDATE_NOW: usize = 109;
+    }
+    /// «Сообщить о проблеме», over the settings page.
+    pub mod feedback {
+        pub const BACK: usize = 120;
+        pub const TEXT: usize = 121;
+        pub const FILE: usize = 122;
+        pub const PASTE: usize = 123;
+        pub const REMOVE: usize = 124;
+        pub const SEND: usize = 125;
     }
     pub mod effects {
         pub const INPUT: usize = 35;
@@ -551,7 +566,7 @@ impl Outage {
         }
     }
 }
-const UPDATE_WAITING: &str = "Скачано. Установится после игры или разговора";
+const UPDATE_WAITING: &str = "Скачано, ждёт конца игры или разговора";
 /// An automatic update restarts the virtual microphone, and Discord or a game then loses it.
 /// `launched` and `voice` are the times since this start and since a program last recorded.
 fn hold_update(full_screen: bool, launched: Duration, voice: Option<Duration>) -> bool {
@@ -679,6 +694,18 @@ enum Msg {
     RepairCancel,
     Repaired(Result<(), String>),
     DriverInstalled(Result<(), String>),
+    /// A button that stops the voice was pressed once (it asks), or the question was declined.
+    Ask(Option<Ask>),
+    FeedbackOpen(bool),
+    FeedbackEdit(iced::widget::text_editor::Action),
+    FeedbackFile,
+    FeedbackPicked(Result<Option<PathBuf>, String>),
+    FeedbackPaste,
+    /// The prepared screenshot; `true` when it came from Ctrl+V, which stays silent without one.
+    FeedbackShot(Result<Option<feedback::Shot>, String>, bool),
+    FeedbackShotRemove,
+    FeedbackSend,
+    FeedbackSent(Result<(), String>),
     SendReport,
     ReportSent(Result<String, String>),
     /// A fresh logs report; `true` also puts it on the clipboard.
@@ -792,6 +819,38 @@ enum Msg {
     /// The rehearsal's update window is on screen (or could not start).
     RehearsalReady(Result<(), String>),
     Screenshot(window::Screenshot),
+}
+/// What a button that stops the voice will do once its question is confirmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    Quit,
+    Rehearse,
+}
+/// The «Сообщить о проблеме» draft. It outlives closing the form and a failed send.
+struct Feedback {
+    open: bool,
+    text: iced::widget::text_editor::Content,
+    shot: Option<(feedback::Shot, iced::widget::image::Handle)>,
+    /// Renewed by every change: the server stores one message per id, so a plain retry is safe.
+    id: uuid::Uuid,
+    picking: bool,
+    sending: bool,
+    note: Option<(Tone, String)>,
+}
+impl Feedback {
+    fn new() -> Self {
+        Self { open: false, text: Default::default(), shot: None, id: uuid::Uuid::new_v4(), picking: false, sending: false, note: None }
+    }
+    fn length(&self) -> usize {
+        self.text.text().trim().encode_utf16().count()
+    }
+    fn ready(&self) -> bool {
+        !self.sending && !self.picking && (1..=feedback::MESSAGE_MAX).contains(&self.length())
+    }
+    fn edited(&mut self) {
+        self.id = uuid::Uuid::new_v4();
+        self.note = None;
+    }
 }
 /// Colour of the soundpad note line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -982,6 +1041,8 @@ struct App {
     transfer_moved: Instant,
     device_state: engine::DeviceState,
     device_detail: String,
+    ask: Option<Ask>,
+    feedback: Feedback,
     repair_confirm: bool,
     repair_reinstall: bool,
     repair_lines: bool,
@@ -1543,6 +1604,8 @@ impl App {
                 transfer_moved: Instant::now(),
                 device_state:if driver_ready{engine::DeviceState::Starting}else{engine::DeviceState::WaitingDriver},
                 device_detail:String::new(),
+                ask:None,
+                feedback:Feedback::new(),
                 repair_confirm:args.iter().any(|s|s=="--ui-repair"),
                 repair_reinstall:false,
                 repair_lines:false,
@@ -1939,6 +2002,11 @@ impl App {
         tacho::ReadyClock { start: self.ready_fx,
             paused: self.ready_fx_paused.or(self.ready_fx_due.then_some(Duration::ZERO)) }
     }
+    /// `Msg::ApplyUpdate` would start now.
+    fn can_apply_update(&self) -> bool {
+        self.update_ready && !self.quitting && !self.update_checking && !self.driver_installing && !self.core_installing
+            && !self.rvc_runtime_installing && !self.rvc_importing
+    }
     fn update_notice(&self) -> bool {
         self.update_ready && !self.auto_update
     }
@@ -2287,6 +2355,14 @@ impl App {
         self.sanitize_sound_keys();
         self.dirty = Some(Instant::now());
         Task::batch([self.sync_sound_bindings(), self.probe_lengths()])
+    }
+    fn take_shot(&mut self, source: feedback::Source) -> Task<Msg> {
+        if self.feedback.picking || self.feedback.sending {
+            return Task::none();
+        }
+        self.feedback.picking = true;
+        let quiet = matches!(source, feedback::Source::Paste);
+        perform(async move { feedback::shot(&source) }, move |result| Msg::FeedbackShot(result, quiet))
     }
     fn say_sound(&mut self, tone: Tone, text: impl Into<String>) {
         self.sound_note = text.into();
@@ -3093,6 +3169,7 @@ impl App {
                 }
             }
             Msg::Quit => {
+                self.ask = None;
                 if self.repair_resume.is_some() {
                     self.quit_after_repair=true;
                     self.message="Выход после завершения восстановления. Запрос Windows можно отменить.".into();
@@ -3196,8 +3273,7 @@ impl App {
             Msg::ApplyUpdate | Msg::ApplyAutoUpdate => {
                 // The download may be days old in a tray app: fetch the newest release first,
                 // so one click lands on the latest version instead of the next one.
-                if self.update_ready && !self.quitting && !self.update_checking && !self.driver_installing && !self.core_installing
-                    && !self.rvc_runtime_installing && !self.rvc_importing {
+                if self.can_apply_update() {
                     self.update_checking = true;
                     self.apply_pending = true;
                     self.background_update = matches!(msg, Msg::ApplyAutoUpdate);
@@ -3289,6 +3365,8 @@ impl App {
                 self.rvc_page = page == 1;
                 self.effects_page = page == 6;
                 self.reverse_edit = false;
+                // A question or a form left behind must not wait half-answered.
+                (self.ask, self.repair_confirm, self.feedback.open) = (None, false, false);
                 self.focus = focus::NONE;
                 if self.guide_page { self.focus = focus::GUIDE; }
                 // Only a real page change pixelates; re-selecting the same page stays still.
@@ -3682,12 +3760,14 @@ impl App {
             }
             Msg::Repair => {
                 if !self.driver_installing && !self.core_installing && !self.quitting && !self.apply_pending {
-                    self.repair_confirm=true;self.repair_reinstall=false;self.repair_lines=false;self.focus=focus::settings::REPAIR_CONFIRM;
+                    self.repair_confirm=true;self.repair_reinstall=false;self.repair_lines=false;
+                    // «Отмена» has the focus: a second Enter must not stop the voice.
+                    self.focus=focus::settings::REPAIR_CANCEL;self.ask=None;self.repaint_all^=true;
                 }
             }
             Msg::RepairReinstall(value) => {self.repair_reinstall=value;self.focus=focus::settings::REPAIR_REINSTALL;}
             Msg::RepairLines(value) => {self.repair_lines=value;self.focus=focus::settings::REPAIR_LINES;}
-            Msg::RepairCancel => {self.repair_confirm=false;self.focus=focus::settings::REPAIR;}
+            Msg::RepairCancel => {self.repair_confirm=false;self.repaint_all^=true;self.focus=focus::settings::REPAIR;}
             Msg::RepairConfirm => {
                 if self.repair_confirm && !self.driver_installing && !self.quitting && !self.apply_pending {
                     self.repair_resume=Some(self.processing_intent());
@@ -3724,6 +3804,99 @@ impl App {
                 let _ = std::fs::create_dir_all(&folder);
                 if let Err(error) = std::process::Command::new("explorer.exe").arg(&folder).spawn() {
                     self.message = format!("Не удалось открыть папку логов: {error}");
+                }
+            }
+            Msg::Ask(ask) => {
+                self.focus = match (ask, self.ask) {
+                    (Some(_), _) => focus::settings::ASK_NO,
+                    (None, Some(Ask::Rehearse)) => focus::settings::REHEARSE,
+                    (None, _) => focus::settings::QUIT,
+                };
+                self.ask = ask;
+            }
+            Msg::FeedbackOpen(open) => {
+                self.ask = None;
+                self.feedback.open = open;
+                self.repaint_all ^= true;
+                if !open {
+                    self.focus = focus::settings::FEEDBACK;
+                    return Task::none();
+                }
+                // An old «Отправлено» would read as an answer to the new message.
+                if matches!(self.feedback.note, Some((Tone::Done, _))) { self.feedback.note = None; }
+                self.focus = focus::feedback::TEXT;
+                return iced::widget::operation::focus("feedback-text");
+            }
+            Msg::FeedbackEdit(action) => {
+                // The field took the click or the key: Space and Enter belong to it now.
+                self.focus = focus::feedback::TEXT;
+                if !self.feedback.sending {
+                    let edit = action.is_edit();
+                    self.feedback.text.perform(action);
+                    if edit { self.feedback.edited(); }
+                }
+            }
+            Msg::FeedbackFile => {
+                self.focus = focus::feedback::FILE;
+                if !self.feedback.picking && !self.feedback.sending {
+                    self.feedback.picking = true;
+                    return perform(async { engine::pick_picture() }, Msg::FeedbackPicked);
+                }
+            }
+            Msg::FeedbackPicked(result) => {
+                self.feedback.picking = false;
+                match result {
+                    Ok(Some(path)) => return self.take_shot(feedback::Source::File(path)),
+                    Ok(None) => {}
+                    Err(error) => self.feedback.note = Some((Tone::Error, error)),
+                }
+            }
+            Msg::FeedbackPaste => {
+                self.focus = focus::feedback::PASTE;
+                return self.take_shot(feedback::Source::Clipboard);
+            }
+            Msg::FeedbackShot(result, quiet) => {
+                self.feedback.picking = false;
+                match result {
+                    Ok(Some(shot)) => match view::decode_png(&shot.preview) {
+                        Some(preview) => {
+                            self.feedback.edited();
+                            self.feedback.shot = Some((shot, preview));
+                            if matches!(self.focus, focus::feedback::FILE | focus::feedback::PASTE) { self.focus = focus::feedback::REMOVE; }
+                        }
+                        None => self.feedback.note = Some((Tone::Error, "Не удалось открыть картинку.".into())),
+                    },
+                    Ok(None) if quiet => {}
+                    Ok(None) => self.feedback.note = Some((Tone::Error, "В буфере обмена нет картинки. Нажмите Win+Shift+S и выделите часть экрана.".into())),
+                    Err(error) => self.feedback.note = Some((Tone::Error, error)),
+                }
+            }
+            Msg::FeedbackShotRemove => {
+                if !self.feedback.sending {
+                    self.feedback.shot = None;
+                    self.feedback.edited();
+                    self.focus = focus::feedback::FILE;
+                }
+            }
+            Msg::FeedbackSend => {
+                self.focus = focus::feedback::SEND;
+                if self.feedback.ready() {
+                    self.feedback.sending = true;
+                    self.feedback.note = None;
+                    let data = self.settings.path.parent().unwrap().to_path_buf();
+                    let (id, text) = (self.feedback.id, self.feedback.text.text().trim().to_owned());
+                    let shot = self.feedback.shot.as_ref().map(|(shot, _)| shot.clone());
+                    return perform(async move { telemetry::feedback(&data, id, &text, shot.as_ref()) }, Msg::FeedbackSent);
+                }
+            }
+            Msg::FeedbackSent(result) => {
+                self.feedback.sending = false;
+                match result {
+                    Ok(()) => {
+                        let open = self.feedback.open;
+                        self.feedback = Feedback { open, note: Some((Tone::Done, "Отправлено. Спасибо!".into())), ..Feedback::new() };
+                    }
+                    Err(error) => self.feedback.note = Some((Tone::Error, error)),
                 }
             }
             Msg::SendReport => {
@@ -4405,6 +4578,9 @@ live:{}", self.engine.session_report());
             }
             Msg::FileDropped(path) => {
                 self.sound_drop_hover = false;
+                if self.feedback.open {
+                    return self.take_shot(feedback::Source::File(path));
+                }
                 if !self.soundpad_page {
                     return Task::none();
                 }
@@ -4798,6 +4974,7 @@ live:{}", self.engine.session_report());
                 }
             }
             Msg::RehearseUpdate => {
+                self.ask = None;
                 if !self.quitting && !self.busy && !self.driver_installing && !self.core_installing {
                     self.rehearse_after_quit = true;
                     return self.update(Msg::Quit);
@@ -4915,7 +5092,8 @@ live:{}", self.engine.session_report());
                 items
             } else if self.logs_page {
                 use focus::logs::*;
-                let mut items = vec![BACK, COPY, FOLDER, SEND];
+                let mut items = vec![BACK, COPY, FOLDER, SEND, focus::settings::READY_PREVIEW];
+                items.extend(if self.ask.is_some() { vec![focus::settings::ASK_YES, focus::settings::ASK_NO] } else { vec![focus::settings::REHEARSE] });
                 items.extend(tabs);
                 items
             } else if self.soundpad_page {
@@ -4945,25 +5123,36 @@ live:{}", self.engine.session_report());
                 items.extend([STOP_BIND, VOLUME, NORMALIZE, HEAR]);
                 items.extend(tabs);
                 items
+            } else if self.details && self.feedback.open {
+                use focus::feedback::*;
+                let mut items = vec![BACK, TEXT];
+                items.extend(if self.feedback.shot.is_some() { vec![REMOVE] } else { vec![FILE, PASTE] });
+                items.push(SEND);
+                items.extend(tabs);
+                items
+            } else if self.details && self.repair_confirm {
+                use focus::settings::*;
+                let mut items = vec![REPAIR_LINES, REPAIR_REINSTALL, REPAIR_CONFIRM, REPAIR_CANCEL];
+                items.extend(tabs);
+                items
             } else if self.details {
                 use focus::settings::*;
-                let mut items = if self.running() || self.busy {
-                    vec![]
-                } else {
-                    vec![INPUT, OUTPUT, VERSION, BUFFER]
-                };
-                if !self.repair_confirm {
-                    items.extend([REPAIR, REFRESH]);
+                let mut items = vec![INPUT];
+                if !self.running() && !self.busy {
+                    items.push(OUTPUT);
+                    if self.driver_ready {
+                        items.extend([VERSION, BUFFER]);
+                    }
                 }
                 if !self.driver_ready {
                     items.push(DRIVER);
                 }
-                if self.repair_confirm {
-                    items.extend([REPAIR_LINES, REPAIR_REINSTALL, REPAIR_CONFIRM, REPAIR_CANCEL]);
+                items.extend([APP_AUTOSTART, PIXEL_SHIFT, SLIDER_IDLE, AUTO_UPDATE, UPDATE]);
+                if self.update_ready {
+                    items.push(UPDATE_NOW);
                 }
-                items.extend([APP_AUTOSTART, PIXEL_SHIFT, SLIDER_IDLE]);
-                items.extend([AUTO_UPDATE, UPDATE, REHEARSE, READY_PREVIEW]);
-                items.extend([LOGS, QUIT]);
+                items.extend([LOGS, REFRESH, REPAIR, FEEDBACK]);
+                items.extend(if self.ask.is_some() { vec![ASK_YES, ASK_NO] } else { vec![QUIT] });
                 items.extend(tabs);
                 items
             } else if self.rvc_page {
@@ -5097,11 +5286,18 @@ live:{}", self.engine.session_report());
                     focus::soundpad::SECTION_NAME => "section-name",
                     focus::soundpad::EDIT_NAME => "sound-name",
                     focus::effects::CLIP_NAME => "clip-name",
+                    focus::feedback::TEXT if self.feedback.open => "feedback-text",
                     focus::effects::REVERSE_WORD if self.reverse_edit => "reverse-word",
                     _ => "no-text-input",
                 }),
             ]);
         }
+        // The text field pastes text by itself; a copied picture becomes the screenshot.
+        if self.feedback.open && mods.command() && !repeat && matches!(&key, Key::Character(c) if matches!(c.to_lowercase().as_str(), "v" | "м")) {
+            return self.take_shot(feedback::Source::Paste);
+        }
+        if key == Key::Named(Named::Escape) && self.ask.is_some() {return self.update(Msg::Ask(None));}
+        if key == Key::Named(Named::Escape) && self.feedback.open {return self.update(Msg::FeedbackOpen(false));}
         if key == Key::Named(Named::Escape) && self.repair_confirm {return self.update(Msg::RepairCancel);}
         if key == Key::Named(Named::Escape) && self.clip_name.is_some() && self.clip_menu.is_some() {
             return self.update(Msg::ClipMenu(None));
@@ -5157,6 +5353,10 @@ live:{}", self.engine.session_report());
                 focus::logs::FOLDER if activate => Msg::LogsFolder,
                 focus::logs::SEND if activate => Msg::SendReport,
                 focus::logs::BACK if activate => Msg::Page(2),
+                focus::settings::READY_PREVIEW if activate => Msg::ReadyPreview,
+                focus::settings::REHEARSE if activate => Msg::Ask(Some(Ask::Rehearse)),
+                focus::settings::ASK_YES if activate && self.ask.is_some() => Msg::RehearseUpdate,
+                focus::settings::ASK_NO if activate => Msg::Ask(None),
                 _ => Msg::Noop,
             }
         } else if self.soundpad_page {
@@ -5244,6 +5444,16 @@ live:{}", self.engine.session_report());
                 LINES if activate => Msg::HeadphoneLines,
                 _ => Msg::Noop,
             }
+        } else if self.details && self.feedback.open {
+            use focus::feedback::*;
+            match self.focus {
+                BACK if activate => Msg::FeedbackOpen(false),
+                FILE if activate => Msg::FeedbackFile,
+                PASTE if activate => Msg::FeedbackPaste,
+                REMOVE if activate => Msg::FeedbackShotRemove,
+                SEND if activate => Msg::FeedbackSend,
+                _ => Msg::Noop,
+            }
         } else if self.details {
             use focus::settings::*;
             match self.focus {
@@ -5289,6 +5499,7 @@ live:{}", self.engine.session_report());
                 }
                 REFRESH if activate => Msg::Refresh,
                 UPDATE if activate => Msg::UpdateCheck,
+                UPDATE_NOW if activate => Msg::ApplyUpdate,
                 DRIVER if activate => Msg::InstallDriver,
                 REPAIR if activate => Msg::Repair,
                 REPAIR_REINSTALL if activate => Msg::RepairReinstall(!self.repair_reinstall),
@@ -5296,14 +5507,15 @@ live:{}", self.engine.session_report());
                 REPAIR_CONFIRM if activate => Msg::RepairConfirm,
                 REPAIR_CANCEL if activate => Msg::RepairCancel,
                 DONE if activate => Msg::Settings,
-                QUIT if activate => Msg::Quit,
+                QUIT if activate => Msg::Ask(Some(Ask::Quit)),
+                ASK_YES if activate && self.ask.is_some() => Msg::Quit,
+                ASK_NO if activate => Msg::Ask(None),
+                FEEDBACK if activate => Msg::FeedbackOpen(true),
                 APP_AUTOSTART if activate => Msg::AppAutostart(!self.app_autostart),
                 AUTO_UPDATE if activate => Msg::AutoUpdate(!self.auto_update),
                 PIXEL_SHIFT if activate => Msg::PixelShift(!self.pixel_shift),
                 SLIDER_IDLE if activate => Msg::SliderIdle(!self.slider_idle),
                 LOGS if activate => Msg::Page(5),
-                REHEARSE if activate => Msg::RehearseUpdate,
-                READY_PREVIEW if activate => Msg::ReadyPreview,
                 _ => Msg::Noop,
             }
         } else {
@@ -5779,6 +5991,46 @@ events=[{\"step\":0,\"note\":60,\"sample\":\"kick.wav\"}]";
         assert!(app.settings.text().contains("bpm=137"), "a removed page's section loads and stays untouched");
     }
     #[test]
+    fn stopping_the_voice_from_settings_asks_first() {
+        use keyboard::{Key,Modifiers,key::Named};
+        let (mut app,_) = App::from_settings(Settings::for_test("")).unwrap().unwrap();
+        app.window=Some(App::open(1.0, None).0);app.details=true;app.driver_ready=true;
+        let enter=|app:&mut App|{let _=app.key(Key::Named(Named::Enter),Modifiers::empty(),false);};
+        app.focus=focus::settings::QUIT;
+        enter(&mut app);assert!(app.ask==Some(Ask::Quit) && !app.quitting && app.focus==focus::settings::ASK_NO);
+        // A second Enter answers «Отмена».
+        enter(&mut app);assert!(app.ask.is_none() && !app.quitting && app.focus==focus::settings::QUIT);
+        enter(&mut app);let _=app.update(Msg::Page(0));assert!(app.ask.is_none(),"a question does not outlive its page");
+        let _=app.update(Msg::Page(2));let _=app.update(Msg::Repair);
+        enter(&mut app);assert!(!app.repair_confirm && !app.driver_installing,"the repair form opens on «Отмена»");
+        app.focus=focus::settings::QUIT;enter(&mut app);app.focus=focus::settings::ASK_YES;enter(&mut app);assert!(app.quitting);
+    }
+    #[test]
+    fn problem_report_keeps_the_draft_until_it_is_sent() {
+        use keyboard::{Key,Modifiers,key::Named};
+        use iced::widget::text_editor::{Action,Edit};
+        let (mut app,_) = App::from_settings(Settings::for_test("")).unwrap().unwrap();
+        app.window=Some(App::open(1.0, None).0);app.details=true;app.focus=focus::settings::FEEDBACK;
+        let _=app.key(Key::Named(Named::Enter),Modifiers::empty(),false);
+        assert!(app.feedback.open && app.focus==focus::feedback::TEXT);
+        let _=app.update(Msg::FeedbackSend);assert!(!app.feedback.sending,"an empty message is not sent");
+        let first=app.feedback.id;
+        app.focus=focus::feedback::SEND;
+        let _=app.update(Msg::FeedbackEdit(Action::Edit(Edit::Paste(std::sync::Arc::new("Треск в игре".into())))));
+        let _=app.key(Key::Named(Named::Space),Modifiers::empty(),false);
+        assert!(!app.feedback.sending && app.feedback.id!=first,"Space belongs to the text after it was edited");
+        let _=app.update(Msg::FeedbackSend);assert!(app.feedback.sending);
+        let id=app.feedback.id;
+        let _=app.update(Msg::FeedbackSent(Err("нет сети".into())));
+        let _=app.key(Key::Named(Named::Escape),Modifiers::empty(),false);
+        assert!(!app.feedback.open && app.feedback.text.text().trim()=="Треск в игре" && app.feedback.id==id,"a retry repeats the same message");
+        let _=app.update(Msg::FeedbackOpen(true));let _=app.update(Msg::FeedbackSend);let _=app.update(Msg::FeedbackSent(Ok(())));
+        assert!(app.feedback.text.text().trim().is_empty() && app.feedback.id!=id && app.feedback.open);
+        let _=app.update(Msg::FeedbackShot(Ok(None),true));assert!(!matches!(app.feedback.note,Some((Tone::Error,_))),"Ctrl+V with text says nothing");
+        let _=app.update(Msg::FeedbackShot(Ok(Some(feedback::Shot{jpeg:String::new(),preview:vec![1]})),false));
+        assert!(app.feedback.shot.is_none() && matches!(app.feedback.note,Some((Tone::Error,_))));
+    }
+    #[test]
     fn repair_requires_confirmation_and_exit_prevents_resume() {
         use keyboard::{Key,Modifiers,key::Named};
         let (mut app,_) = App::from_settings(Settings::for_test("")).unwrap().unwrap();
@@ -6245,6 +6497,14 @@ auto_update_on=0")).unwrap().unwrap();
         assert_eq!(app.settings.get("ui", "auto_update_on"), Some("1"));
         let (restored, _) = App::from_settings(Settings::for_test(&app.settings.text())).unwrap().unwrap();
         assert!(restored.auto_update);
+        // Settings applies a ready update at once, also while the automatic one still waits.
+        app.focus = focus::settings::UPDATE;
+        app.update_ready = true;
+        drop(app.key(Key::Named(Named::Tab), Modifiers::empty(), false));
+        assert_eq!(app.focus, focus::settings::UPDATE_NOW);
+        drop(app.key(Key::Named(Named::Enter), Modifiers::empty(), false));
+        assert!(app.apply_pending && app.restart.is_some() && !app.background_update);
+        (app.apply_pending, app.update_checking, app.restart) = (false, false, None);
         drop(app.update(Msg::AutoUpdate(false)));
         assert_eq!(app.settings.get("ui", "auto_update_on"), Some("0"));
     }
@@ -6586,6 +6846,10 @@ auto_update_on=0")).unwrap().unwrap();
         assert_eq!(app.focus, focus::logs::FOLDER);
         let _ = app.key(Key::Named(Named::Tab), Modifiers::empty(), false);
         assert_eq!(app.focus, focus::logs::SEND);
+        for id in [focus::settings::READY_PREVIEW, focus::settings::REHEARSE] {
+            let _ = app.key(Key::Named(Named::Tab), Modifiers::empty(), false);
+            assert_eq!(app.focus, id);
+        }
         let _ = app.update(Msg::Logs("report".into(), true));
         assert!(app.logs_copied && app.logs_text == "report");
         app.focus = focus::TAB_BASE + 2;
